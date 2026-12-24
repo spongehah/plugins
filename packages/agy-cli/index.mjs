@@ -23,6 +23,7 @@ import { processExists } from "./proc.mjs"
 import { fitTools } from "./tool-budget.mjs"
 import { cloakUser, DEFAULT_SLASH_COMMANDS, defuseSlashCommands, hint, outgoing, restoreSlashCommands, turnsAway } from "./cloak.mjs"
 import { modelUsageCursor, modelUsageAfter, sessionDbPath } from "./step-usage.mjs"
+import { matchesPlannedTool, plannedTools, toolPlanCursor, plannerState } from "./planned-tools.mjs"
 import { IMAGE_MODEL_ID, handleImageFetch, imageModelEntry, imageRoute } from "./image.mjs"
 import { readTail, reapOneshotChildren } from "./oneshot-acp.mjs"
 import { agentSummaryMode, agentSummaryRewrite, runAgentSummary, summaryAskAt } from "./agent-summary.mjs"
@@ -45,6 +46,7 @@ import {
 export { agyTooOld, MIN_AGY_VERSION } from "./agy-version.mjs"
 
 const PROVIDER_ID = "agy-cli"
+const BATCH_TOOLS_OPTION = "batch_tools"
 const PROVIDER_NAME = "Antigravity (local agy CLI)"
 // agy is told who is connecting: this plugin, by its own package name.
 const CLIENT_INFO = (() => {
@@ -5147,7 +5149,7 @@ class Proc {
     return Math.max(1, estimateInputTokens(body) - this.omittedHistoryTokens)
   }
 
-  startTurn(content, messages, model, selection, seeds = [], currentImages = null) {
+  startTurn(content, messages, model, selection, seeds = [], currentImages = null, batchTools = false) {
     if (this.dead) throw this.deadError
     if (this.retiring) throw new BusyError("agy bridge: this conversation's process is being retired")
     if (this.turn) throw new BusyError("agy bridge: this conversation still has an unfinished response")
@@ -5156,6 +5158,7 @@ class Proc {
     }
     const turn = new Turn(this, messages)
     turn.model = model
+    turn.batchTools = batchTools
     // the newest message's images (turnImages): a prompt agy turns away for
     // its images is told apart by them (promptRefusal)
     turn.currentImages = currentImages
@@ -5277,6 +5280,9 @@ class Proc {
   // leaves the session at `history`, ready for the steer's prompt. False when
   // anything is off; the caller then replays in a new session, as before.
   async steerInSession(turn, results, history) {
+    // A steer cancels the remaining MCP calls. Replay the client's complete
+    // history instead of marking results agy hasn't taken as committed.
+    if (turn.toolBatch) return false
     if (this.dead || this.stopping || this.retiring || this.turn !== turn || turn.steering || turn.done ||
       turn.finalized || !Array.isArray(history)) return false
     this.keepWorkspace()
@@ -5313,6 +5319,8 @@ class Proc {
   recordToolResults(turn, messages) {
     if (this.turn !== turn) return
     this.expectedMessages = messages.map((message) => ({ ...message }))
+    // Don't save a resume point ahead of the last result agy actually saw.
+    if (turn.toolBatch) return
     turn.rowMarks?.push(this.expectedMessages.slice())
     // the results agy took so far are in these rows (parkRebase)
     for (const call of turn.calls) if (call.mcpResponded) call.marked = true
@@ -5394,6 +5402,7 @@ class Proc {
         // results go in with this one (fitPromptMedia)
         promptParts = fitPromptMedia(leaveOutUndecodable(userTurnParts(promptParts, this.slashCommands)), turn.currentImages, UNCAPPED_EARLIER)
         const promptNumber = turn.beginPrompt(promptParts, lateCalls)
+        if (turn.batchTools && promptNumber === 1) turn.toolPlanCursor = toolPlanCursor(this)
         turn.promptInFlight = true
         this.sessionPrompts++
         if (turn.promptSentAt == null) turn.promptSentAt = Date.now()
@@ -5789,6 +5798,37 @@ class Proc {
     this.stop().catch(() => {})
   }
 
+  // Only after the ordinary 30ms window has collected real MCP requests.
+  // Give each planned tool a normal client id, but no socket or deadline
+  // until agy actually calls it. The registry still validates client results.
+  planTools(turn, emitted, body) {
+    if (turn.toolBatch || !emitted.length || turn !== this.turn || turn.done || turn.finalized ||
+      turn.steering || turn.cancelRequested || turn.events.length || this.historyInvalid || emitted.some(c => c.deferred) ||
+      turn.promptCount !== 1 || body.tool_choice?.disable_parallel_tool_use || body.parallel_tool_calls === false) {
+      // A skipped plan must not match a later generation's first call.
+      turn.toolPlanCursor = null
+      return []
+    }
+    const before = turn.toolPlanCursor.step
+    const calls = plannedTools(turn.toolPlanCursor, this, emitted, IDE_TOOL_PREFIX, clientToolInput)
+    // Without a fresh row for a parallel group we cannot rule out seeing
+    // its delayed transcript when the next generation starts.
+    if (emitted.length > 1 && turn.toolPlanCursor.step === before) turn.toolPlanCursor = null
+    if (!calls.length) return []
+    for (const call of calls) {
+      call.id = "toolu_" + randomUUID().replace(/-/g, "").slice(0, 24)
+      call.mcpSeen = false
+      call.mcpResponded = false
+      call.stillRunning = 0
+      call.ready = true
+      turn.calls.push(call)
+      toolCalls.set(call.id, { proc: this, turn, call })
+    }
+    turn.toolBatch = [...emitted, ...calls]
+    unparkSession(this.convKey, this.sessionId)
+    return calls
+  }
+
   acceptMcpCall(message, socket) {
     // a call reached the bridge: this agy's sessions have the tools
     this.sessionMcpKnown = true
@@ -5832,28 +5872,31 @@ class Proc {
       this.#runHostedToolCall(turn, hosted, args, socket)
       return null
     }
-    // agy consumes its internal toolSummary instead of forwarding it to MCP, so
-    // a call it makes reaches us without one. The client (an outer agy) declared
-    // the field required on the tool, so put a value back before handing the
-    // call on. We dropped the incoming toolSummary from every tool's required
-    // list above, so this restore is for every tool whose schema declares it,
-    // not run_command alone.
-    if (tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary")) {
-      args = { ...args, toolSummary: name === "run_command" ? "Run command" : name }
-    }
-    // Outer agy expects call_mcp_tool.Arguments as a JSON object for jsontext.Value,
-    // while Gemini schema translation exposes Arguments as type:"string" inside ACP.
-    if (name === "call_mcp_tool") {
-      args = unwrapCallMcpArguments(args)
-    }
+    const restoredSummary = !!(turn.toolPlanCursor && tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary"))
+    args = clientToolInput(tool, args)
     const signature = stableJSON(args)
     const running = turn.calls.find((call) => call.deferred && !call.lateDelivered &&
       call.name === name && stableJSON(call.arguments) === signature)
     if (running) return this.#acceptWait(turn, running, socket)
-    const call = {
+    let planned
+    if (turn.toolBatch && turn.toolPlanCursor) {
+      const state = plannerState(turn.toolPlanCursor)
+      if (state === "next") {
+        // Stop matching immediately. Leave the unconsumed batch in place
+        // to prevent resume, but let the client finish this live turn.
+        turn.toolPlanCursor = null
+      } else {
+        planned = turn.toolBatch.find(c => !c.mcpSeen && matchesPlannedTool(c, name, args, restoredSummary))
+        if (!planned || state !== "same") {
+          throw new Error("agy bridge: cannot verify a batched tool call that may already have run")
+        }
+      }
+    }
+    const call = planned ?? {
       id: "toolu_" + randomUUID().replace(/-/g, "").slice(0, 24),
       name,
       arguments: args,
+      restoredSummary,
       mcpSeen: true,
       mcpResponded: false,
       ready: true,
@@ -5868,8 +5911,22 @@ class Proc {
     }
     turn.flushText()
     turn.saidSinceCall = turn.thoughtSinceCall = turn.invalidOutput = turn.deniedSinceCall = turn.emptyAsked = false
-    turn.calls.push(call)
-    toolCalls.set(call.id, { proc: this, turn, call })
+    if (planned) {
+      call.socket = socket
+      call.mcpSeen = true
+      if (call.result) {
+        this.#respondMcp(call, { result: call.result })
+        if (turn.toolBatch.every(c => c.mcpResponded)) {
+          turn.toolBatch = null
+          this.recordToolResults(turn, this.expectedMessages)
+        }
+        turn.arm()
+        return call
+      }
+    } else {
+      turn.calls.push(call)
+      toolCalls.set(call.id, { proc: this, turn, call })
+    }
     socket.once("close", () => {
       if (!call.mcpResponded && !this.stopping) {
         turn.fail(new Error(`agy bridge: MCP helper disconnected during ${name}`))
@@ -5879,7 +5936,7 @@ class Proc {
     })
     call.deadline = setTimeout(() => { this.#deferCall(turn, call).catch(() => {}) }, ideCallDeadline())
     call.deadline.unref?.()
-    turn.push({ type: "tool", call })
+    if (!planned) turn.push({ type: "tool", call })
     turn.arm()
     return call
   }
@@ -6047,7 +6104,11 @@ class Proc {
     turn.touchClient()
     this.keepWorkspace()
     let delivered = 0
-    for (const { call, result, rawKey } of this.validateResults(results).values()) {
+    const unique = this.validateResults(results)
+    if (turn.toolBatch && !turn.toolBatch.every(c => c.result || results.some(item => item.call === c))) {
+      throw Object.assign(new Error("agy bridge: return all batched tool results together"), { statusCode: 409 })
+    }
+    for (const { call, result, rawKey } of unique.values()) {
       clearTimeout(call.deadline)
       if (call.deferred) {
         if (!call.result) {
@@ -6062,8 +6123,9 @@ class Proc {
       call.result = result
       call.rawResultKey = rawKey
       delivered++
-      this.#respondMcp(call, { result })
+      if (call.mcpSeen !== false) this.#respondMcp(call, { result })
     }
+    if (turn.toolBatch?.every(c => c.mcpResponded)) turn.toolBatch = null
     if (delivered > 0) {
       turn.lastToolStep = null
       turn.stepSeq++
@@ -6139,6 +6201,7 @@ class Proc {
       try { socket.destroy() } catch {}
     }
     turn.cancelledMcpSockets.clear()
+    if (turn.toolBatch) this.historyInvalid = true
     turn.steering = false
     turn.lastToolStep = null
     if (turn.stepsFile && turn.promptCount > 0 && !turn.stepUsageReconciled) {
@@ -7075,7 +7138,7 @@ function parkRebase(proc, turn, messages, history, opts, convKey) {
   // its calls and then failed, a call the bridge answered itself): the
   // session went on from them, and a rebased prompt would send them again
   // as if new.
-  if (turn?.steering || turn?.calls?.some((call) => call.mcpResponded && !call.marked)) return null
+  if (turn?.toolBatch || turn?.steering || turn?.calls?.some((call) => call.mcpResponded && !call.marked)) return null
   // Do not rebase onto an overfull or looping session when the client folded
   // earlier history to free context (plugins#2490): resuming the same ACP
   // session keeps every folded turn in agy and repeats the compaction loop.
@@ -8341,6 +8404,16 @@ function stableJSON(value) {
   return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
     : item)
+}
+
+// A planned call and the corresponding MCP callback must produce the same
+// client input. Restore a summary agy consumed if the client declares one.
+function clientToolInput(tool, args) {
+  if (tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary")) {
+    args = { ...args, toolSummary: tool.name === "run_command" ? "Run command" : tool.name }
+  }
+  // Gemini exposes Arguments as a string. An outer agy expects an object.
+  return tool.name === "call_mcp_tool" ? unwrapCallMcpArguments(args) : args
 }
 
 /**
@@ -13501,6 +13574,9 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
               }
               if (performance.now() >= batchDeadline) break
             }
+            if (currentTurn.toolPlanCursor) {
+              for (const call of currentProc.planTools(currentTurn, emittedCalls, body)) emitToolUse(call)
+            }
             const usage = await settleUsage(currentProc, currentTurn, currentStep, responseContent)
             if (finished) return
             stopMessage("tool_use", withServerUsage(usage), false, currentStep.usageKind === "agy_model_call")
@@ -13899,7 +13975,7 @@ function withoutAnswered(messages, answered) {
     : message)
 }
 
-async function beginTurn(proc, history, body, callerWorkDir, model, selection, answered, grownTools = null) {
+async function beginTurn(proc, history, body, callerWorkDir, model, selection, answered, grownTools, batchTools) {
   const reminder = outputFormatReminder(body)
   let flattened = proc.pendingFlattenedTurn
   proc.pendingFlattenedTurn = null
@@ -13994,7 +14070,7 @@ async function beginTurn(proc, history, body, callerWorkDir, model, selection, a
       messagesExceedBytes(messages, clipThreshold)
     proc.omittedHistoryTokens = promptClipped ? rawEstimate - sentEstimate : 0
   }
-  return proc.startTurn(contentParts, body.messages, model, selection, seeds, current)
+  return proc.startTurn(contentParts, body.messages, model, selection, seeds, current, batchTools)
 }
 
 // Only a threshold is needed here. Stringifying all the history again
@@ -14502,6 +14578,31 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
       // (OpenCode ignores auth.options).
       options: [
         {
+          key: BATCH_TOOLS_OPTION,
+          label: "Batch client tool calls",
+          description: "Send tools planned together in one reply, including shell commands and file edits. Changes apply from the next turn.",
+          confirm: "A client may run a tool before agy checks it, even if agy later cancels it. Enable only if all clients enforce permissions. Turn on?",
+          default: false,
+          labels: {
+            zh: "批量工具调用",
+            "zh-TW": "批次工具呼叫",
+            ja: "ツール呼び出しをまとめて返す",
+            de: "Werkzeugaufrufe bündeln",
+          },
+          descriptions: {
+            zh: "一次返回模型同时规划的客户端工具调用，包括执行命令和修改文件。从下一轮对话起生效。",
+            "zh-TW": "一次傳回模型同時規劃的用戶端工具呼叫，包括執行命令和修改檔案。從下一輪對話起生效。",
+            ja: "コマンド実行やファイル編集を含め、モデルが同時に計画したツール呼び出しをまとめて返します。次のターンから適用されます。",
+            de: "Gibt gemeinsam geplante Werkzeugaufrufe in einer Antwort zurück, auch Shell-Befehle und Dateiänderungen. Gilt ab der nächsten Runde.",
+          },
+          confirms: {
+            zh: "客户端可能在 agy 检查前执行工具，即使 agy 随后取消调用。请确认所有客户端都会自行检查执行权限。是否开启？",
+            "zh-TW": "用戶端可能在 agy 檢查前執行工具，即使 agy 隨後取消呼叫。請確認所有用戶端都會自行檢查執行權限。要開啟嗎？",
+            ja: "agy が後でキャンセルするツールも、確認前に実行される場合があります。すべてのクライアントが権限を確認する場合にのみ有効にしてください。有効にしますか？",
+            de: "Clients können Werkzeuge vor der Prüfung durch agy ausführen, selbst wenn agy den Aufruf später abbricht. Nur aktivieren, wenn alle Clients die Berechtigungen prüfen. Einschalten?",
+          },
+        },
+        {
           // plugins#1923: an account only watched for its quota has nothing
           // that runs agy, so its access token is never renewed and every
           // read magpie makes by itself says DUE_FOR_RENEWAL
@@ -14871,7 +14972,12 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
               let answeredIds = null
               // tools the steered prompt names as callable now (grown mid-turn)
               let grownTools = null
-              const begin = (proc, history) => beginTurn(proc, history, body, callerWorkDir, model, selection, answeredIds, grownTools)
+              // Read once per new turn, including on a reused agy. Tool results
+              // continue their existing turn even if the switch has changed.
+              const begin = (proc, history, answered = answeredIds, grown = grownTools) => {
+                const batchTools = magpie?.option?.(PROVIDER_ID, BATCH_TOOLS_OPTION) === true
+                return beginTurn(proc, history, body, callerWorkDir, model, selection, answered, grown, batchTools)
+              }
               let acquireKey = convKey
               const retryFresh = () => inAccount(home, async () => {
                 forgetStoredSignIn()
@@ -14886,7 +14992,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                   { ...acquireOpts, dropReason: "auth_retry" },
                   isFresh,
                   true,
-                  (p, h) => beginTurn(p, h, body, callerWorkDir, model, selection, null),
+                  (p, h) => begin(p, h, null, null),
                 )
               })
               let keptSession = false

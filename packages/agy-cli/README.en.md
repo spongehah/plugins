@@ -162,6 +162,38 @@ MCP server. The control port listens on loopback only, with a token per process.
   Without it agy loads larger tools on demand, out of the model's function
   list, and the model cannot reach them (#989).
 
+### Batch client tool calls (off by default)
+
+In Magpie, edit Antigravity (local agy CLI) under Providers. Turn on
+**Batch client tool calls** under Plugin options and save. The next turn
+uses the new setting without restarting Magpie or agy. A turn already in
+progress keeps its setting through all tool results. With the switch off,
+the bridge forwards actual MCP calls and skips transcript reads for batching.
+
+**The switch covers all declared client tools**, including shell commands,
+file edits and tools that invoke other MCP tools. A client can execute a
+call before agy checks it, even if agy later cancels or rejects it.
+Enable this only if all clients enforce their own permissions.
+
+To switch from a terminal, first check that the serving plugin lists
+`batch_tools`. If you have multiple versions installed, replace `agy-cli`
+with the exact path or package spec of the one serving the provider.
+
+```sh
+magpie plugin options agy-cli
+magpie plugin options agy-cli '{"batch_tools":true}'   # enable
+magpie plugin options agy-cli '{"batch_tools":false}'  # disable
+```
+
+After the first MCP call the bridge checks the current session's
+`transcript_full.jsonl` for a fresh, completed plan of 2–16 distinct calls.
+All must qualify. Requests disabling parallel tools, ordered calls, native
+or hosted tools, and incomplete or ambiguous plans keep the normal flow.
+Return all results together by tool call ID. The bridge holds each result
+until agy requests the same tool and arguments in that generation. If the
+generation can no longer be verified, the bridge reports an MCP error
+instead of asking the client to repeat a potentially completed action.
+
 ## Features
 
 - **The models agy offers**: the list follows the model option agy advertises

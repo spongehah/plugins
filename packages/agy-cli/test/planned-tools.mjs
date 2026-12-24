@@ -1,0 +1,526 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import { READ_TOOL, baseBody, continueWithToolResults, createBridgeKit, readJson, readSse } from "./testkit.mjs"
+
+const read = (file) => ({ name: "mcp_ide-tools_Read", args: { path: file, toolSummary: "Read a file" } })
+const plan = {
+  type: "PLANNER_RESPONSE", status: "DONE", step_index: 1, response_id: "g1",
+  tool_calls: [read("/a"), read("/b")],
+}
+const timedPlan = { ...plan, response_id: undefined, created_at: "2026-01-01T00:00:00Z" }
+
+function append(kit, sessionId, row) {
+  const dir = path.join(kit.home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs")
+  fs.mkdirSync(dir, { recursive: true })
+  fs.appendFileSync(path.join(dir, "transcript_full.jsonl"), JSON.stringify(row) + "\n")
+}
+
+function batchOption(enabled) {
+  return { magpie: { option: (provider, key) => provider === "agy-cli" && key === "batch_tools" ? enabled() : undefined } }
+}
+
+async function withKit(run, pluginInput = batchOption(() => true)) {
+  const kit = await createBridgeKit({ agentVersion: "1.6.4", pluginInput })
+  try {
+    await run(kit)
+  } finally {
+    await kit.dispose()
+  }
+}
+
+// agy issues B only after it has received the real result of A.
+function serialReads(kit, row = plan) {
+  const replies = []
+  kit.prompts.push(async (agent) => {
+    if (row) append(kit, agent.sessionId, row)
+    for (const file of ["/a", "/b"]) {
+      const reply = await agent.tool("Read", { path: file })
+      replies.push(reply.result.content[0].text)
+    }
+    await agent.text("done")
+  })
+  return replies
+}
+
+test("batch_tools defaults off and switches between turns in one live ACP session", async () => {
+  let enabled = false
+  const seen = []
+  await withKit(async (kit) => {
+    const option = kit.plugin.auth.options.find(o => o.key === "batch_tools")
+    assert.equal(option?.default, false)
+    assert.ok(option.confirm && option.confirms.zh)
+    let body = baseBody()
+    for (const [step, batch, next] of [[1, false, true], [5, true, false], [9, false, false]]) {
+      const replies = serialReads(kit, { ...plan, step_index: step, response_id: "g" + step })
+      const first = await readSse(await kit.request(body))
+      assert.deepEqual(first.content.map(c => c.input.path), batch ? ["/a", "/b"] : ["/a"])
+      // A switch while results are outstanding applies to the next turn.
+      enabled = next
+      body = continueWithToolResults(body, first, c => c.input.path)
+      if (!batch) {
+        const second = await readSse(await kit.request(body))
+        assert.deepEqual(second.content.map(c => c.input.path), ["/b"])
+        body = continueWithToolResults(body, second, c => c.input.path)
+      }
+      const final = await readSse(await kit.request(body))
+      assert.equal(final.stopReason, "end_turn")
+      assert.deepEqual(replies, ["/a", "/b"])
+      body.messages.push({ role: "assistant", content: final.content }, { role: "user", content: "continue " + step })
+    }
+    assert.equal(kit.promptSerial, 3)
+    assert.equal(kit.acpSpawns.length, 1)
+    assert.equal(kit.sessionSerial, 1)
+    assert.deepEqual(seen, [false, true, false])
+  }, batchOption(() => {
+    seen.push(enabled)
+    return enabled
+  }))
+})
+
+for (const stream of [true, false]) {
+  test(`serial reads share one response and match reversed results by id (stream=${stream})`, async () => {
+    await withKit(async (kit) => {
+      const replies = serialReads(kit)
+      const body = baseBody({ stream })
+      const parse = stream ? readSse : readJson
+      const first = await parse(await kit.request(body))
+      assert.equal(first.stopReason, "tool_use")
+      assert.deepEqual(first.content.map(c => c.input), [{ path: "/a" }, { path: "/b" }])
+      assert.notEqual(first.content[0].id, first.content[1].id)
+      const next = continueWithToolResults(body, first, c => "result " + c.input.path)
+      next.messages.at(-1).content.reverse()
+      const done = await parse(await kit.request(next))
+      assert.equal(done.stopReason, "end_turn")
+      assert.deepEqual(replies, ["result /a", "result /b"])
+      assert.equal(kit.promptSerial, 1)
+      assert.equal(kit.turns[0].proc.historyInvalid, false)
+    })
+  })
+}
+
+test("a completed plan without response_id returns grep and three globs in one response", async () => {
+  await withKit(async (kit) => {
+    const calls = [["grep", "needle"], ["glob", "*.go"], ["glob", "*.ts"], ["glob", "*.js"]]
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      const tool_calls = calls.map(([name, pattern]) => ({ name: "mcp_ide-tools_" + name, args: { pattern } }))
+      append(kit, agent.sessionId, { ...timedPlan, tool_calls })
+      for (const [name, pattern] of calls) {
+        const reply = await agent.tool(name, { pattern })
+        replies.push(reply.result.content[0].text)
+      }
+      await agent.text("done")
+    })
+    const tools = ["grep", "glob"].map(name => ({ name, input_schema: { type: "object", properties: { pattern: { type: "string" } } } }))
+    const body = baseBody({ tools })
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => [c.name, c.input.pattern]), calls)
+    const next = continueWithToolResults(body, first, c => "result " + c.input.pattern)
+    next.messages.at(-1).content.reverse()
+    assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
+    assert.deepEqual(replies, calls.map(([, pattern]) => "result " + pattern))
+    assert.equal(kit.promptSerial, 1)
+    assert.equal(kit.turns[0].proc.historyInvalid, false)
+  })
+})
+
+test("batches arbitrary client tool names and routes their results", async () => {
+  await withKit(async (kit) => {
+    // These are simulated client calls. The fixture only exchanges JSON.
+    const calls = [["Read", "/a"], ["Bash", "/b"], ["custom_action", "/c"]]
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      const tool_calls = calls.map(([name, path]) => ({ name: "mcp_ide-tools_" + name, args: { path } }))
+      append(kit, agent.sessionId, { ...plan, tool_calls })
+      for (const [name, path] of calls) {
+        const reply = await agent.tool(name, { path })
+        replies.push(reply.result.content[0].text)
+      }
+      await agent.text("done")
+    })
+    const body = baseBody({ tools: calls.map(([name]) => ({ ...READ_TOOL, name })) })
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => [c.name, c.input.path]), calls)
+    const next = continueWithToolResults(body, first, c => "result " + c.name)
+    next.messages.at(-1).content.reverse()
+    assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
+    assert.deepEqual(replies, calls.map(([name]) => "result " + name))
+  })
+})
+
+const boardTool = {
+  name: "read_board",
+  input_schema: {
+    type: "object", required: ["board", "toolSummary"],
+    properties: { board: { type: "string" }, toolSummary: { type: "string" }, filter: { type: "object" } },
+  },
+}
+const boardCall = (board, toolSummary, extra) => ({ name: "mcp_ide-tools_read_board", args: { board, toolSummary, ...extra } })
+
+test("agy strips the declared toolSummary from both the first and later MCP calls", async () => {
+  await withKit(async (kit) => {
+    const calls = ["alpha", "beta", "gamma", "delta"].map(board => boardCall(board, "Read " + board))
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, { ...timedPlan, tool_calls: calls })
+      for (const { args } of calls) {
+        const reply = await agent.tool("read_board", { board: args.board })
+        replies.push(reply.result.content[0].text)
+      }
+      await agent.text("done")
+    })
+    const body = baseBody({ tools: [boardTool] })
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => c.input.board), calls.map(c => c.args.board))
+    assert.deepEqual(first.content.slice(1).map(c => c.input), calls.slice(1).map(c => c.args))
+    const next = continueWithToolResults(body, first, c => "result " + c.input.board)
+    next.messages.at(-1).content.reverse()
+    assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
+    assert.deepEqual(replies, calls.map(c => "result " + c.args.board))
+    assert.equal(kit.promptSerial, 1)
+    assert.equal(kit.turns[0].proc.historyInvalid, false)
+  })
+})
+
+for (const [why, first, second, actual] of [
+  ["only the summary distinguishes two calls", boardCall("a", "First"), boardCall("a", "Again"), { board: "a", toolSummary: "First" }],
+  ["an explicit MCP summary conflicts", boardCall("a", "First"), boardCall("b", "Second"), { board: "a", toolSummary: "Changed" }],
+  ["a nested summary differs", boardCall("a", "First", { filter: { toolSummary: "Original" } }),
+    boardCall("b", "Second"), { board: "a", filter: { toolSummary: "Changed" } }],
+]) {
+  test(`a declared toolSummary keeps the plan separate when ${why}`, async () => {
+    await withKit(async (kit) => {
+      kit.prompts.push(async (agent) => {
+        append(kit, agent.sessionId, { ...timedPlan, tool_calls: [first, second] })
+        await agent.tool("read_board", actual)
+        await agent.text("done")
+      })
+      const body = baseBody({ tools: [boardTool] })
+      const reply = await readSse(await kit.request(body))
+      assert.equal(reply.content.length, 1)
+      assert.equal((await readSse(await kit.request(continueWithToolResults(body, reply)))).stopReason, "end_turn")
+    })
+  })
+}
+
+test("planned tools use original names and their arguments match real MCP conversions", async () => {
+  const name = "mcp__plugin_cc-docs_claude-code-docs__query_docs_filesystem_claude_code_docs"
+  const alias = "tcde11bac___query_docs_filesystem_claude_code_docs"
+  const args = { ServerName: "test", ToolName: "lookup", Arguments: '{"key":"alpha"}' }
+  const calls = [[alias, { query: "example" }], ["call_mcp_tool", args], ["run_command", { toolSummary: "Preview" }]]
+  await withKit(async (kit) => {
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, { ...plan, tool_calls: calls.map(([key, args]) => ({ name: "mcp_ide-tools_" + key, args })) })
+      for (const [key, args] of calls) {
+        const reply = await agent.tool(key, args)
+        replies.push(reply.result.content[0].text)
+      }
+      await agent.text("done")
+    })
+    const body = baseBody({ tools: [
+      { name, input_schema: { type: "object", properties: { query: { type: "string" } } } },
+      { name: "call_mcp_tool", input_schema: { type: "object" } },
+      { name: "run_command", input_schema: { type: "object", properties: { toolSummary: { type: "string" } } } },
+    ] })
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => c.name), [name, "call_mcp_tool", "run_command"])
+    assert.deepEqual(first.content[1].input.Arguments, { key: "alpha" })
+    assert.equal(first.content[2].input.toolSummary, "Preview")
+    const next = continueWithToolResults(body, first, c => c.name)
+    assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
+    assert.deepEqual(replies, [name, "call_mcp_tool", "run_command"])
+  })
+})
+
+const edit = { name: "mcp_ide-tools_Edit", args: { path: "/b" } }
+async function unverifiableCallback(base, change) {
+  await withKit(async (kit) => {
+    let second
+    kit.prompts.push(async (agent) => {
+      const original = { ...base, tool_calls: [read("/a"), edit] }
+      append(kit, agent.sessionId, original)
+      await agent.tool("Read", { path: "/a" })
+      append(kit, agent.sessionId, { ...original, ...change })
+      second = await agent.tool("Edit", edit.args)
+      await agent.text("stopped")
+    })
+    const body = baseBody({ tools: [READ_TOOL, { ...READ_TOOL, name: "Edit" }] })
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => c.name), ["Read", "Edit"])
+    const done = await readSse(await kit.request(continueWithToolResults(body, first)))
+    assert.equal(done.stopReason, "end_turn")
+    assert.match(second.error.message, /cannot verify/)
+    assert.equal(kit.turns[0].proc.historyInvalid, true)
+  })
+}
+
+test("an unverifiable callback cannot send the client the same action twice", () =>
+  unverifiableCallback(plan, { status: "RUNNING" }))
+test("a changed timestamp at the same step without response_id invalidates the held result", () =>
+  unverifiableCallback(timedPlan, { created_at: "2026-01-01T00:00:01Z" }))
+test("a changed response_id cannot fall back to the same timestamp", () =>
+  unverifiableCallback({ ...timedPlan, response_id: "g1" }, { response_id: "g2" }))
+test("a changed tool list at the same step without response_id invalidates the held result", () =>
+  unverifiableCallback(timedPlan, { tool_calls: [read("/different"), edit] }))
+
+test("batching leaves hosted web fetches with the bridge", async () => {
+  const magpie = { askedOnlySearches: true, option: (_, key) => ["native_web_fetch", "batch_tools"].includes(key) ? true : undefined }
+  await withKit(async (kit) => {
+    const hosted = { name: "mcp_ide-tools_web_fetch", args: { urls: ["https://example.invalid"] } }
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, { ...plan, tool_calls: [read("/a"), hosted] })
+      await agent.tool("Read", { path: "/a" })
+      await agent.text("done")
+    })
+    const body = baseBody({ tools: [READ_TOOL, { type: "web_fetch_20250910", name: "web_fetch" }] })
+    const first = await readSse(await kit.request(body))
+    assert.ok(kit.turns[0].proc.hostedTools.has("web_fetch"))
+    assert.deepEqual(first.content.map(c => c.name), ["Read"])
+    assert.equal((await readSse(await kit.request(continueWithToolResults(body, first)))).stopReason, "end_turn")
+  }, { magpie })
+})
+
+test("an incomplete batch answers neither tool and a complete retry succeeds", async () => {
+  await withKit(async (kit) => {
+    const replies = serialReads(kit)
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.equal(first.content.length, 2)
+    const partial = continueWithToolResults(body, first, () => "discard")
+    partial.messages.at(-1).content.pop()
+    assert.equal((await kit.request(partial)).status, 409)
+    assert.deepEqual(replies, [])
+    const next = continueWithToolResults(body, first, c => c.input.path)
+    assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
+    assert.deepEqual(replies, ["/a", "/b"])
+  })
+})
+
+test("a real callback after the HTTP response but before results joins its existing call", async () => {
+  await withKit(async (kit) => {
+    let callB, replyB
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, plan)
+      callB = () => agent.tool("Read", { path: "/b" })
+      await agent.tool("Read", { path: "/a" })
+      await agent.text((await replyB).result.content[0].text)
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.equal(first.content.length, 2)
+    replyB = callB()
+    const next = continueWithToolResults(body, first, c => "received " + c.input.path)
+    const done = await readSse(await kit.request(next))
+    assert.equal(done.stopReason, "end_turn")
+    assert.equal(done.content[0].text, "received /b")
+  })
+})
+
+for (const [why, overrides, row, pluginInput] of [
+  ["no Magpie options", {}, plan, {}],
+  ["option not set", {}, plan, batchOption(() => undefined)],
+  ["option switched off", {}, plan, batchOption(() => false)],
+  ["parallel calls disabled", { tool_choice: { type: "auto", disable_parallel_tool_use: true } }, plan],
+  ["OpenAI parallel calls disabled", { parallel_tool_calls: false }, plan],
+  ["missing transcript", {}, null],
+  ["unfinished planner response", {}, { ...plan, status: "RUNNING" }],
+  ["neither response_id nor created_at", {}, { ...plan, response_id: undefined }],
+  ["malformed timestamp without response_id", {}, { ...timedPlan, created_at: "not a timestamp" }],
+  ["malformed response_id with timestamp", {}, { ...timedPlan, response_id: 42 }],
+  ["missing step index", {}, { ...timedPlan, step_index: undefined }],
+  ["invalid step index", {}, { ...timedPlan, step_index: "1" }],
+  ["outside the bounded tail", {}, { ...plan, content: "x".repeat(262144) }],
+  ["ordered reads", {}, { ...plan, tool_calls: [read("/a"), { ...read("/b"), waitForPreviousTools: true }] }],
+  ["undeclared tool", {}, { ...plan, tool_calls: [read("/a"), { name: "mcp_ide-tools_Glob", args: { pattern: "*" } }] }],
+  ["native tool", {}, { ...plan, tool_calls: [read("/a"), { name: "read_file", args: { path: "/b" } }] }],
+  ["first arguments differ", {}, { ...plan, tool_calls: [read("/wrong"), read("/b")] }],
+  ["duplicate arguments", {}, { ...plan, tool_calls: [read("/a"), read("/a")] }],
+]) {
+  test(`serial reads stay separate: ${why}`, async () => {
+    await withKit(async (kit) => {
+      const replies = serialReads(kit, row)
+      let body = baseBody(overrides)
+      for (const file of ["/a", "/b"]) {
+        const step = await readSse(await kit.request(body))
+        assert.deepEqual(step.content.map(c => c.input), [{ path: file }])
+        body = continueWithToolResults(body, step, () => file)
+      }
+      assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+      assert.deepEqual(replies, ["/a", "/b"])
+    }, pluginInput)
+  })
+}
+
+for (const existing of [plan, timedPlan]) {
+  test(`a plan on disk before the prompt cannot supply a second call (id=${!!existing.response_id})`, async () => {
+    await withKit(async (kit) => {
+      append(kit, "fake-session-1", existing)
+      serialReads(kit, null)
+      const first = await readSse(await kit.request(baseBody()))
+      assert.equal(kit.turns[0].proc.sessionId, "fake-session-1")
+      assert.deepEqual(first.content.map(c => c.input), [{ path: "/a" }])
+    })
+  })
+}
+
+async function successivePlans(makePlan) {
+  await withKit(async (kit) => {
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      for (const step of [1, 4]) {
+        append(kit, agent.sessionId, makePlan(step))
+        for (const file of ["/a", "/b"]) {
+          replies.push((await agent.tool("Read", { path: file })).result.content[0].text)
+          append(kit, agent.sessionId, { type: "GENERIC", status: "DONE", step_index: step + (file === "/a" ? 1 : 2) })
+        }
+      }
+      await agent.text("done")
+    })
+    const ids = new Set()
+    let body = baseBody()
+    for (const prefix of ["first", "second"]) {
+      const step = await readSse(await kit.request(body))
+      assert.equal(step.content.length, 2)
+      for (const call of step.content) ids.add(call.id)
+      body = continueWithToolResults(body, step, c => prefix + c.input.path)
+    }
+    assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+    assert.equal(ids.size, 4)
+    assert.deepEqual(replies, ["first/a", "first/b", "second/a", "second/b"])
+  })
+}
+
+test("successive plans reuse neither the previous results nor the previous ids", () =>
+  successivePlans(step => ({ ...plan, step_index: step, response_id: "g" + step })))
+
+test("successive plans without response_id get fresh results even within the same second", () =>
+  successivePlans(step => ({ ...timedPlan, step_index: step })))
+
+async function laterGeneration(firstPlan, nextPlan) {
+  await withKit(async (kit) => {
+    let second
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, firstPlan)
+      await agent.tool("Read", { path: "/a" })
+      append(kit, agent.sessionId, { ...nextPlan, step_index: 4, tool_calls: [read("/b")] })
+      second = await agent.tool("Read", { path: "/b" })
+      await agent.text("done")
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.equal(first.content.length, 2)
+    const next = continueWithToolResults(body, first, () => "old")
+    const fresh = await readSse(await kit.request(next))
+    assert.equal(fresh.stopReason, "tool_use")
+    assert.notEqual(fresh.content[0].id, first.content[1].id)
+    const done = await readSse(await kit.request(continueWithToolResults(next, fresh, () => "new")))
+    assert.equal(done.stopReason, "end_turn")
+    assert.equal(second.result.content[0].text, "new")
+  })
+}
+
+test("the same arguments in a later generation need a fresh result", () =>
+  laterGeneration(plan, { ...plan, response_id: "g2" }))
+
+test("a newer step without response_id cannot take the previous step's held result", () =>
+  laterGeneration(timedPlan, timedPlan))
+
+test("a planned read agy never requested invalidates the live history", async () => {
+  await withKit(async (kit) => {
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, plan)
+      await agent.tool("Read", { path: "/a" })
+      await agent.text("done")
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.equal(first.content.length, 2)
+    const done = await readSse(await kit.request(continueWithToolResults(body, first)))
+    assert.equal(done.stopReason, "end_turn")
+    assert.equal(kit.turns[0].proc.historyInvalid, true)
+  })
+})
+
+test("real callbacks can cover part of a plan without disabling the next generation", async () => {
+  await withKit(async (kit) => {
+    const received = []
+    kit.prompts.push(async (agent) => {
+      for (const [step, files] of [[1, ["/a", "/b", "/c"]], [5, ["/d", "/e"]]]) {
+        append(kit, agent.sessionId, { ...timedPlan, step_index: step, tool_calls: files.map(read) })
+        const initial = step === 1 ? 2 : 1
+        const replies = await agent.tools(files.slice(0, initial).map(path => ["Read", { path }]))
+        for (const path of files.slice(initial)) replies.push(await agent.tool("Read", { path }))
+        received.push(...replies.map(r => r.result.content[0].text))
+      }
+      await agent.text("done")
+    })
+    let body = baseBody()
+    for (const expected of [["/a", "/b", "/c"], ["/d", "/e"]]) {
+      const result = await readSse(await kit.request(body))
+      assert.deepEqual(result.content.map(c => c.input.path), expected)
+      body = continueWithToolResults(body, result, c => c.input.path)
+    }
+    assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+    assert.deepEqual(received, ["/a", "/b", "/c", "/d", "/e"])
+    assert.equal(kit.promptSerial, 1)
+  })
+})
+
+test("a mismatch in the second real callback keeps the rest of the plan private", async () => {
+  await withKit(async (kit) => {
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, { ...plan, tool_calls: [read("/a"), read("/b"), read("/c")] })
+      await agent.tools([["Read", { path: "/a" }], ["Read", { path: "/other" }]])
+      await agent.text("done")
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => c.input.path), ["/a", "/other"])
+    assert.equal((await readSse(await kit.request(continueWithToolResults(body, first)))).stopReason, "end_turn")
+  })
+})
+
+test("the next generation cannot reuse a parallel batch whose callbacks already arrived", async () => {
+  await withKit(async (kit) => {
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, plan)
+      await agent.tools([["Read", { path: "/a" }], ["Read", { path: "/b" }]])
+      // The new planner row isn't on disk yet.
+      await agent.tool("Read", { path: "/a" })
+      await agent.text("done")
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.equal(first.content.length, 2)
+    const next = continueWithToolResults(body, first)
+    const second = await readSse(await kit.request(next))
+    assert.deepEqual(second.content.map(c => c.input), [{ path: "/a" }])
+    assert.equal((await readSse(await kit.request(continueWithToolResults(next, second)))).stopReason, "end_turn")
+  })
+})
+
+test("a steer replays both results without committing a partial batch to agy", async () => {
+  await withKit(async (kit) => {
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, plan)
+      await agent.tool("Read", { path: "/a" })
+    })
+    kit.prompts.push(async (agent) => {
+      const prompt = JSON.stringify(agent.prompt)
+      assert.match(prompt, /result-a/)
+      assert.match(prompt, /result-b/)
+      await agent.text("steered")
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.equal(first.content.length, 2)
+    const follow = continueWithToolResults(body, first, c => "result-" + c.input.path.slice(1))
+    follow.messages.at(-1).content.push({ type: "text", text: "Change direction now" })
+    const final = await readSse(await kit.request(follow))
+    assert.equal(final.content[0]?.text, "steered")
+    assert.equal(kit.acpSpawns.length, 2)
+  })
+})
