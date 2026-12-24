@@ -179,6 +179,62 @@ MCP server. The control port listens on loopback only, with a token per process.
   Without it agy loads larger tools on demand, out of the model's function
   list, and the model cannot reach them (#989).
 
+### Batch client tool calls (off by default)
+
+In Magpie, edit Antigravity (local agy CLI) under Providers. Turn on
+**Batch client tool calls** under Plugin options and save. The next turn
+uses the new setting without restarting Magpie or agy. A turn already in
+progress keeps its setting through all tool results. With the switch off,
+the bridge forwards actual MCP calls and skips transcript reads for batching.
+
+**The switch covers all declared client tools**, including shell commands,
+file edits and tools that invoke other MCP tools. A client can execute a
+call before agy checks it, even if agy later cancels or rejects it.
+Enable this only if all clients enforce their own permissions.
+
+To switch from a terminal, first check that the serving plugin lists
+`batch_tools`. If you have multiple versions installed, replace `agy-cli`
+with the exact path or package spec of the one serving the provider.
+
+```sh
+magpie plugin options agy-cli
+magpie plugin options agy-cli '{"batch_tools":true}'   # enable
+magpie plugin options agy-cli '{"batch_tools":false}'  # disable
+```
+
+After the first MCP call the bridge checks the current session's
+`transcript_full.jsonl` for a fresh, completed plan of 2–16 distinct calls.
+All must qualify. Requests disabling parallel tools, ordered calls, native
+or hosted tools, and incomplete or ambiguous plans keep the normal flow.
+Return all results together by tool call ID. The bridge holds each result
+until agy requests the same tool and arguments in that generation. If the
+generation can no longer be verified, the bridge reports an MCP error
+instead of asking the client to repeat a potentially completed action.
+
+Keep the original IDs on both calls and results. The client can reorder
+calls or results when IDs, names and arguments agree. For rewritten IDs
+the bridge requires a unique tool name in the batch and matching arguments.
+A gateway may already have paired results by position if IDs went missing.
+Leave batching off if your client cannot keep same-name calls and results paired.
+
+When the bridge detects missing, duplicate or ambiguous entries in the
+pending batch, it returns HTTP 409 and keeps the turn waiting. Resubmit the
+complete saved results before the turn expires. Do not run the tools again.
+If a new instruction accompanies the results and agy has taken none of
+them, the bridge tries to resume from the last confirmed history before
+the batch. It falls back to replay when it cannot safely resume.
+
+If agy moves on while waiting for results, the previous batch still has to
+pass the same checks. Once the client supplies the saved results, the bridge
+checks each new plan independently. Polls for slow tools are never sent
+early as new operations. If agy skips a planned call, the turn can continue
+but the bridge will not save the unconfirmed history for resumption.
+
+Look for `"action":"batch_tools"` in `[agy-bridge]` logs to see the
+planning, matching, rejection and recovery decisions. `advanced` means
+agy moved to a new generation. `skipped` counts calls in the previous
+batch that never reached MCP.
+
 ## Features
 
 - **The models agy offers**: the list follows the model option agy advertises
