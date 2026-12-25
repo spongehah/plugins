@@ -194,6 +194,21 @@ until agy requests the same tool and arguments in that generation. If the
 generation can no longer be verified, the bridge reports an MCP error
 instead of asking the client to repeat a potentially completed action.
 
+Keep the original IDs on both calls and results. The client can reorder
+calls or results when IDs, names and arguments agree. For rewritten IDs
+the bridge requires a unique tool name in the batch and matching arguments.
+A gateway may already have paired results by position if IDs went missing.
+Leave batching off if your client cannot keep same-name calls and results paired.
+
+When the bridge detects missing, duplicate or ambiguous entries in the
+pending batch, it returns HTTP 409 and keeps the turn waiting. Resubmit the
+complete saved results before the turn expires. Do not run the tools again.
+If a new instruction accompanies the results and agy has taken none of
+them, the bridge tries to resume from the last confirmed history before
+the batch. It falls back to replay when it cannot safely resume.
+Look for `"action":"batch_tools"` in `[agy-bridge]` logs to see the
+planning, matching, rejection and recovery decisions.
+
 ## Features
 
 - **The models agy offers**: the list follows the model option agy advertises

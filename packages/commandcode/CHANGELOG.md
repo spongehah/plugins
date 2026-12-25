@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.38
+
+- Codex's compaction works on an open model again (DeepSeek and the
+  others): it sends the whole history and no tools, and Command Code
+  answered 400 `invalid_request_error`, param `input`, to the custom tool
+  calls in it (`exec`, `apply_patch`). In a request that offers no tool
+  they now go as function calls, the results with them. OpenAI's models
+  and every request with tools go as before. (#2959)
+
+## 0.1.37
+
+- A request from another computer, through a magpie here, is always told
+  its own folder and system: on Go's `/v1/generate`, `workingDir`,
+  `isGitRepo`, `environment` and `x-project-slug` hold what its agent says
+  of them. What it leaves out is `/` (`C:\` on Windows) for the folder, no
+  git repository, and the system the folder's path is of. A request from
+  this computer goes as before.
+
 ## 0.1.36
 
 - The monthly `Credits` window now passes `billing/subscriptions`'s

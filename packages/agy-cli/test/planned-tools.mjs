@@ -299,6 +299,109 @@ test("an incomplete batch answers neither tool and a complete retry succeeds", a
   })
 })
 
+for (const renamed of [false, true]) {
+  test(`reordered planned calls keep the client's history for the next prompt (renamed=${renamed})`, async () => {
+    await withKit(async (kit) => {
+      const second = renamed ? "Lookup" : "Read"
+      const replies = []
+      kit.prompts.push(async (agent) => {
+        append(kit, agent.sessionId, { ...plan, tool_calls: [read("/a"), { ...read("/b"), name: "mcp_ide-tools_" + second }] })
+        for (const [name, path] of [["Read", "/a"], [second, "/b"]]) {
+          const reply = await agent.tool(name, { path })
+          replies.push(reply.result.content[0].text)
+        }
+        await agent.text("done")
+      }, agent => agent.text("next"))
+      const body = baseBody({ tools: renamed ? [READ_TOOL, { ...READ_TOOL, name: second }] : [READ_TOOL] })
+      const first = await readSse(await kit.request(body))
+      assert.equal(first.content.length, 2)
+      if (renamed) first.content.forEach((c, i) => { c.id = "call_g_" + (2 - i) })
+      const next = continueWithToolResults(body, first, c => c.input.path)
+      // Reverse only the calls. The result IDs must still identify the right files.
+      next.messages.at(-2).content.reverse()
+      const done = await readSse(await kit.request(next))
+      assert.deepEqual(replies, ["/a", "/b"])
+      next.messages.push({ role: "assistant", content: done.content }, { role: "user", content: "continue" })
+      assert.equal((await readSse(await kit.request(next))).content[0].text, "next")
+      assert.equal(kit.sessionSerial, 1)
+      assert.equal(kit.promptSerial, 2)
+    })
+  })
+}
+
+for (const [why, change] of [
+  ["trimmed calls with replacement IDs", (calls, results) => {
+    calls.pop()
+    results.pop()
+    calls[0].id = results[0].tool_use_id = "call_g_1"
+  }],
+  ["duplicate result IDs", (_, results) => { results[1].tool_use_id = results[0].tool_use_id }],
+  ["duplicate call IDs", calls => { calls[1].id = calls[0].id }],
+  ["ambiguous same-name calls with replacement IDs", (calls, results) => {
+    calls.reverse()
+    calls.forEach((c, i) => { c.id = results[i].tool_use_id = "call_g_" + (i + 1) })
+  }],
+  ["a missing result filled in by Magpie", (_, results) => {
+    results[1].is_error = true
+    results[1].content = "[The result of this tool call is unavailable: the turn was interrupted.]"
+  }],
+]) {
+  test(`a planned batch survives ${why} until all saved results return`, async () => {
+    await withKit(async (kit) => {
+      const replies = serialReads(kit)
+      const body = baseBody()
+      const first = await readSse(await kit.request(body))
+      assert.equal(first.content.length, 2)
+      const bad = continueWithToolResults(body, first, () => "discard")
+      change(bad.messages.at(-2).content, bad.messages.at(-1).content)
+      const { status } = await kit.request(bad)
+      assert.equal(status, 409)
+      assert.deepEqual(replies, [])
+      const next = continueWithToolResults(body, first, c => c.input.path)
+      assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
+      assert.deepEqual(replies, ["/a", "/b"])
+      assert.equal(kit.promptSerial, 1)
+      assert.equal(kit.sessionSerial, 1)
+    })
+  })
+}
+
+for (const problem of ["missing result", "changed arguments"]) {
+  test(`a default added to a past call cannot bypass a planned batch check for ${problem}`, async () => {
+    await withKit(async (kit) => {
+      const replies = []
+      kit.prompts.push(async (agent) => {
+        await agent.tool("Read", { path: "/before" })
+        append(kit, agent.sessionId, plan)
+        for (const path of ["/a", "/b"]) replies.push((await agent.tool("Read", { path })).result.content[0].text)
+        await agent.text("done")
+      })
+      const body = baseBody()
+      const first = await readSse(await kit.request(body))
+      const next = continueWithToolResults(body, first)
+      const batch = await readSse(await kit.request(next))
+      assert.equal(batch.content.length, 2)
+      const saved = continueWithToolResults(next, batch, c => c.input.path)
+      // The client persisted an explicit default on the already answered call.
+      saved.messages[1].content[0].input.offset = 0
+      const bad = structuredClone(saved)
+      if (problem === "missing result") {
+        const missing = bad.messages.at(-1).content[1]
+        missing.is_error = true
+        missing.content = [{ type: "text", text: "[The result of this tool call is unavailable: the turn was interrupted.]" }]
+      } else bad.messages.at(-2).content[1].input.path = "/other"
+      const { status } = await kit.request(bad)
+      assert.equal(status, 409)
+      assert.deepEqual(replies, [])
+      assert.equal((await readSse(await kit.request(saved))).stopReason, "end_turn")
+      assert.deepEqual(replies, ["/a", "/b"])
+      assert.equal(kit.turns[0].proc.historyInvalid, false)
+      assert.equal(kit.sessionSerial, 1)
+      assert.equal(kit.promptSerial, 1)
+    })
+  })
+}
+
 test("a real callback after the HTTP response but before results joins its existing call", async () => {
   await withKit(async (kit) => {
     let callB, replyB
