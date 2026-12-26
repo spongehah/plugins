@@ -627,3 +627,195 @@ test("a steer replays both results without committing a partial batch to agy", a
     assert.equal(kit.acpSpawns.length, 2)
   })
 })
+
+for (const retryAmbiguous of [false, true]) {
+  test(`a timed-out batch keeps its checks and the next two plans batch (ambiguous retry=${retryAmbiguous})`, async () => {
+    await withKit(async (kit) => {
+      kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "250"
+      const replies = []
+      const pairs = [["/a", "/b"], ["/c", "/d"], ["/e", "/f"]]
+      let queued
+      const nextPlan = new Promise(resolve => { queued = resolve })
+      kit.prompts.push(async (agent) => {
+        for (const [index, files] of pairs.entries()) {
+          if (index === 1) kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "600000"
+          append(kit, agent.sessionId, { ...timedPlan, step_index: 1 + index * 4, tool_calls: files.map(read) })
+          for (const file of files) {
+            const reply = agent.tool("Read", { path: file })
+            if (file === "/c") queued()
+            replies.push((await reply).result.content[0].text)
+          }
+        }
+        await agent.text("done")
+      })
+      let body = baseBody()
+      const first = await readSse(await kit.request(body))
+      assert.deepEqual(first.content.map(c => c.input.path), pairs[0])
+      body = continueWithToolResults(body, first, c => "saved " + c.input.path)
+      const bad = structuredClone(body)
+      bad.messages.at(-2).content.forEach((call, i) => {
+        call.id = bad.messages.at(-1).content[i].tool_use_id = "call_g_" + (i + 1)
+      })
+      assert.equal((await kit.request(bad)).status, 409)
+      // Wait for the actual C callback, after agy received both timeout replies.
+      let timer
+      try {
+        await Promise.race([nextPlan, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("missing next plan")), 5000)
+        })])
+      } finally { clearTimeout(timer) }
+      assert.equal(replies.length, 2)
+      for (const reply of replies) assert.match(reply, /still running/)
+      if (retryAmbiguous) assert.equal((await kit.request(bad)).status, 409)
+      for (const files of pairs.slice(1)) {
+        const step = await readSse(await kit.request(body))
+        assert.deepEqual(step.content.map(c => c.input.path), files)
+        body = continueWithToolResults(body, step, c => "fresh " + c.input.path)
+      }
+      assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+      assert.deepEqual(replies.slice(2), ["fresh /c", "fresh /d", "fresh /e", "fresh /f"])
+      assert.equal(kit.promptSerial, 1)
+      assert.equal(kit.sessionSerial, 1)
+    })
+  })
+}
+
+test("a skipped planned call leaves the history unresumable but later calls still batch", async () => {
+  await withKit(async (kit) => {
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, timedPlan)
+      replies.push((await agent.tool("Read", { path: "/a" })).result.content[0].text)
+      // agy skipped /b. A later plan is independent of its held result.
+      append(kit, agent.sessionId, { ...timedPlan, step_index: 4, tool_calls: [read("/c"), read("/d")] })
+      for (const path of ["/c", "/d"]) replies.push((await agent.tool("Read", { path })).result.content[0].text)
+      await agent.text("done")
+    })
+    let body = baseBody()
+    for (const files of [["/a", "/b"], ["/c", "/d"]]) {
+      const step = await readSse(await kit.request(body))
+      assert.deepEqual(step.content.map(c => c.input.path), files)
+      body = continueWithToolResults(body, step, c => "result " + c.input.path)
+    }
+    assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+    assert.deepEqual(replies, ["result /a", "result /c", "result /d"])
+    assert.equal(kit.turns[0].proc.historyInvalid, true)
+    assert.equal(kit.turns[0].proc.canPark(), false)
+  })
+})
+
+for (const followUp of [false, true]) {
+  test(followUp ? "a late-results prompt skips a prior plan and batches its own" : "a planned poll takes its late result once and leaves later batches enabled", async () => {
+    await withKit(async (kit) => {
+      kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "250"
+      const replies = []
+      let ready = false
+      const readNext = async (agent) => {
+        const c = agent.tool("Read", { path: "/c" })
+        ready = true
+        replies.push((await c).result.content[0].text)
+        if (!followUp) replies.push((await agent.tool("Read", { path: "/b" })).result.content[0].text)
+        append(kit, agent.sessionId, { ...timedPlan, step_index: 9, tool_calls: [read("/e"), read("/f")] })
+        for (const path of ["/e", "/f"]) replies.push((await agent.tool("Read", { path })).result.content[0].text)
+        await agent.text("done")
+      }
+      kit.prompts.push(async (agent) => {
+        append(kit, agent.sessionId, timedPlan)
+        for (const path of ["/a", "/b"]) {
+          const reply = await agent.tool("Read", { path })
+          assert.match(reply.result.content[0].text, /still running/)
+        }
+        kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "600000"
+        // /c starts either a plan containing a poll or a new prompt whose first
+        // call happens to match a plan already on disk before that prompt.
+        const sibling = read(followUp ? "/stale" : "/b")
+        if (!followUp) sibling.args.toolSummary = "Check on the read of /b"
+        append(kit, agent.sessionId, { ...timedPlan, step_index: 5, tool_calls: [read("/c"), sibling] })
+        if (!followUp) return readNext(agent)
+        ready = true
+      })
+      if (followUp) kit.prompts.push(readNext)
+
+      let body = baseBody()
+      if (!followUp) body.tools = [{ ...READ_TOOL, input_schema: {
+        ...READ_TOOL.input_schema, properties: { ...READ_TOOL.input_schema.properties, toolSummary: { type: "string" } },
+      } }]
+      const first = await readSse(await kit.request(body))
+      assert.deepEqual(first.content.map(c => c.input.path), ["/a", "/b"])
+      // MCP omits the summary. Only the early /b has the planner's own description.
+      if (!followUp) assert.deepEqual(first.content.map(c => c.input.toolSummary), ["Read", "Read a file"])
+      const end = Date.now() + 5000
+      while (!ready && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 5))
+      assert.ok(ready, "agy did not finish waiting for both tools")
+      body = continueWithToolResults(body, first, c => "saved " + c.input.path)
+      for (const files of [["/c"], ["/e", "/f"]]) {
+        const step = await readSse(await kit.request(body))
+        assert.deepEqual(step.content.map(c => c.input.path), files)
+        body = continueWithToolResults(body, step, c => "fresh " + c.input.path)
+      }
+      assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+      assert.deepEqual(replies, ["fresh /c", ...(followUp ? [] : ["saved /b"]), "fresh /e", "fresh /f"])
+      assert.equal(kit.promptSerial, followUp ? 2 : 1)
+      assert.equal(kit.sessionSerial, 1)
+    })
+  })
+}
+
+test("a request disabling parallel tools skips only its own plan", async () => {
+  await withKit(async (kit) => {
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, plan)
+      // Another real /a arrives while the old /a, /b plan is still on disk.
+      // That matching prefix must not cause a speculative /b.
+      for (const path of ["/a", "/a", "/b"]) replies.push((await agent.tool("Read", { path })).result.content[0].text)
+      append(kit, agent.sessionId, { ...plan, step_index: 5, response_id: "g2", tool_calls: [read("/a"), read("/c")] })
+      for (const path of ["/a", "/c"]) replies.push((await agent.tool("Read", { path })).result.content[0].text)
+      await agent.text("done")
+    })
+    let body = baseBody({ parallel_tool_calls: false })
+    for (const [i, files] of [["/a"], ["/a"], ["/b"], ["/a", "/c"]].entries()) {
+      const step = await readSse(await kit.request(body))
+      assert.deepEqual(step.content.map(c => c.input.path), files)
+      body = continueWithToolResults(body, step, c => i + c.input.path)
+      delete body.parallel_tool_calls
+    }
+    assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+    assert.deepEqual(replies, ["0/a", "1/a", "2/b", "3/a", "3/c"])
+    assert.equal(kit.promptSerial, 1)
+  })
+})
+
+test("a late-results prompt cannot take a saved result for a call the prior prompt skipped", async () => {
+  await withKit(async (kit) => {
+    kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "250"
+    let firstDone = false, received
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, timedPlan)
+      const a = await agent.tool("Read", { path: "/a" })
+      assert.match(a.result.content[0].text, /still running/)
+      kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "600000"
+      firstDone = true
+    }, async (agent) => {
+      // Only the previous prompt's /a, /b plan is visible on disk.
+      received = (await agent.tool("Read", { path: "/b" })).result.content[0].text
+      await agent.text("done")
+    })
+    const body = baseBody()
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => c.input.path), ["/a", "/b"])
+    const end = Date.now() + 5000
+    while (!firstDone && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.ok(firstDone)
+    const saved = continueWithToolResults(body, first, c => "saved " + c.input.path)
+    const next = await readSse(await kit.request(saved))
+    assert.deepEqual(next.content.map(c => c.input?.path), ["/b"])
+    assert.notEqual(next.content[0].id, first.content[1].id)
+    const done = await readSse(await kit.request(continueWithToolResults(saved, next, () => "fresh /b")))
+    assert.equal(done.stopReason, "end_turn")
+    assert.equal(received, "fresh /b")
+    assert.equal(kit.promptSerial, 2)
+    assert.equal(kit.sessionSerial, 1)
+    assert.equal(kit.turns[0].proc.historyInvalid, true)
+  })
+})

@@ -71,6 +71,19 @@ export function matchesPlannedTool(call, name, args, ignoreSummary) {
     : isDeepStrictEqual(call.arguments, args)
 }
 
+// If a skipped generation isn't on disk yet, the next row may belong
+// to it. Consume that row without pre-sending any of its calls.
+export function skipToolPlan(cursor) {
+  const row = latest(cursor.file)
+  if (!row || row.step_index <= cursor.step) {
+    cursor.skipNext = true
+    return
+  }
+  cursor.step = row.step_index
+  cursor.key = plannerKey(row) ?? cursor.key
+  cursor.skipNext = false
+}
+
 export function plannedTools(cursor, proc, emitted, prefix, clientToolInput) {
   const row = latest(cursor.file)
   if (!row || row.step_index <= cursor.step) return []
@@ -78,6 +91,10 @@ export function plannedTools(cursor, proc, emitted, prefix, clientToolInput) {
   const key = plannerKey(row)
   if (!key || key === cursor.key) return []
   cursor.key = key
+  if (cursor.skipNext) {
+    cursor.skipNext = false
+    return []
+  }
   const calls = row.tool_calls
   if (row.type !== "PLANNER_RESPONSE" || row.status !== "DONE" ||
     !Array.isArray(calls) || calls.length <= emitted.length || calls.length > MAX_CALLS) return []

@@ -23,7 +23,7 @@ import { processExists } from "./proc.mjs"
 import { fitTools } from "./tool-budget.mjs"
 import { cloakUser, DEFAULT_SLASH_COMMANDS, defuseSlashCommands, hint, outgoing, restoreSlashCommands, turnsAway } from "./cloak.mjs"
 import { modelUsageCursor, modelUsageAfter, sessionDbPath } from "./step-usage.mjs"
-import { matchesPlannedTool, plannedTools, toolPlanCursor, plannerState } from "./planned-tools.mjs"
+import { matchesPlannedTool, plannedTools, toolPlanCursor, plannerState, skipToolPlan } from "./planned-tools.mjs"
 import { IMAGE_MODEL_ID, handleImageFetch, imageModelEntry, imageRoute } from "./image.mjs"
 import { readTail, reapOneshotChildren } from "./oneshot-acp.mjs"
 import { agentSummaryMode, agentSummaryRewrite, runAgentSummary, summaryAskAt } from "./agent-summary.mjs"
@@ -4302,6 +4302,8 @@ class Proc {
     this.lateUnsent = null
     this.turn = null
     this.expectedMessages = null
+    // how much agy holds that the client took out since (clearedResults)
+    this.cleared = 0
     // the histories of the conversations that opened as this one did and
     // left their key to it (siblingsLeaving), as historyDigest has them
     this.siblingHistories = []
@@ -4403,6 +4405,7 @@ class Proc {
     this.unsentPrompt = null
     this.lateUnsent = null
     this.expectedMessages = null
+    this.cleared = 0
     this.siblingHistories = []
     this.omittedHistoryTokens = 0
     this.lastCacheRatio = undefined
@@ -4652,6 +4655,7 @@ class Proc {
         this.resumed = true
         this.hasSentFirstTurn = true
         this.expectedMessages = this.resumeFrom.expectedMessages.map((message) => ({ ...message }))
+        this.cleared = this.resumeFrom.cleared ?? 0
       } catch (error) {
         // the RPC's error code only, for the session row (plugins#1495)
         this.resumeFailure = Number.isInteger(error?.acpError?.code) ? `rpc_${error.acpError.code}` : "rpc_failed"
@@ -5188,7 +5192,7 @@ class Proc {
     turn.rowMarks = [messages.map((message) => ({ ...message }))]
     this.#clearSearchCalls()
     this.turn = turn
-    this.expectedMessages = messages.map((message) => ({ ...message }))
+    this.#takeRows(messages)
     this.historyInvalid = false
     this.lastUsed = Date.now()
     this.#runTurn(turn, content, model, selection, seeds).catch(() => {})
@@ -5302,7 +5306,7 @@ class Proc {
   async steerInSession(turn, results, history) {
     // A steer cancels the remaining MCP calls. Replay the client's complete
     // history instead of marking results agy hasn't taken as committed.
-    if (turn.toolBatch) return false
+    if (turn.toolBatch || batchUncommitted(turn)) return false
     if (this.dead || this.stopping || this.retiring || this.turn !== turn || turn.steering || turn.done ||
       turn.finalized || !Array.isArray(history)) return false
     this.keepWorkspace()
@@ -5332,18 +5336,32 @@ class Proc {
     await Promise.race([turn.settled, new Promise((resolve) => setTimeout(resolve, CANCEL_SETTLE_MS))])
     if (turn.done && !turn.finalized) this.finalizeTurn(turn)
     if (!turn.finalized || this.dead || this.stopping || this.historyInvalid || this.turn) return false
-    this.expectedMessages = history.map((message) => ({ ...message }))
+    this.#takeRows(history)
     return true
+  }
+
+  // The rows the session is matched by from here on are the client's; what
+  // it took out of them since, agy still holds.
+  #takeRows(messages) {
+    this.cleared += clearedResults(this.expectedMessages, messages)?.size ?? 0
+    this.expectedMessages = messages.map((message) => ({ ...message }))
   }
 
   recordToolResults(turn, messages) {
     if (this.turn !== turn) return
-    this.expectedMessages = messages.map((message) => ({ ...message }))
-    // Don't save a resume point ahead of the last result agy actually saw.
-    if (turn.toolBatch) return
-    turn.rowMarks?.push(this.expectedMessages.slice())
+    this.#takeRows(messages)
+    // An early result belongs to this row even if agy has yet to take
+    // it. Only fully committed rows can be used as resume points.
+    const committed = !turn.toolBatch && !batchUncommitted(turn)
     // the results agy took so far are in these rows (parkRebase)
-    for (const call of turn.calls) if (call.mcpResponded) call.marked = true
+    for (const call of turn.calls) {
+      if (committed && call.mcpResponded) call.marked = true
+      if (call.result) call.answeredIn ??= messages.length
+    }
+    // the model answered: what failed before is behind it (parkFailed)
+    if (this.failed) this.failed.tries = 0
+    if (!committed) return
+    turn.rowMarks?.push(this.expectedMessages.slice())
     parkStep(this)
   }
 
@@ -5394,6 +5412,7 @@ class Proc {
       // Content a cancelled turn never delivered still belongs to the session.
       // So do the late results of a turn that ended on its reply (plugins#1961).
       let promptParts = mergePromptParts(mergePromptParts(this.lateUnsent, this.unsentPrompt), toPromptParts(content))
+      turn.openedLate = !!(this.lateUnsent || this.unsentPrompt)
       this.unsentPrompt = this.lateUnsent = null
       let usage = null
       let lateCalls = null
@@ -5422,7 +5441,12 @@ class Proc {
         // results go in with this one (fitPromptMedia)
         promptParts = fitPromptMedia(leaveOutUndecodable(userTurnParts(promptParts, this.slashCommands)), turn.currentImages, UNCAPPED_EARLIER)
         const promptNumber = turn.beginPrompt(promptParts, lateCalls)
-        if (turn.batchTools && promptNumber === 1) turn.toolPlanCursor = toolPlanCursor(this)
+        // Late results can open another prompt. Never reuse an earlier
+        // prompt's plan, even if its first call has identical arguments.
+        if (turn.batchTools) {
+          if (turn.toolBatch) this.#advanceBatch(turn)
+          turn.toolPlanCursor = toolPlanCursor(this)
+        }
         turn.promptInFlight = true
         this.sessionPrompts++
         if (turn.promptSentAt == null) turn.promptSentAt = Date.now()
@@ -5481,13 +5505,14 @@ class Proc {
         }
         if (!late.length) {
           await logWatch.close()
+          if (this.failed) this.failed.tries = 0
           turn.complete({ ...(result ?? {}), usage })
           return
         }
         turn.arm()
         await turn.waitLate()
         if (turn.done) return
-        for (const call of late) call.lateDelivered = true
+        for (const call of late) call.lateDelivered = call.latePrompted = true
         if (turn.saidSinceCall && !turn.cancelRequested) {
           // The model has already answered since its last client call, and
           // the client has that text. A follow-up prompt here would add a
@@ -5509,7 +5534,11 @@ class Proc {
         return
       }
       if (isDisabledRefusal(error)) holdDisabled(this.home, this.signIn ?? inAccount(this.home, () => storedSignInNow()))
-      if (error instanceof AgentTurnError && error.keepProcess !== false && !this.dead && !turn.calls.length) {
+      // A step of a tool loop is parked at its request (parkFailed), and this
+      // agy goes: its retry brings the step's results, which no call here
+      // waits for any more.
+      const parkedStep = (turn.calls.length || endsWithResults(this.expectedMessages)) && parkFailed(this, turn, error)
+      if (!parkedStep && error instanceof AgentTurnError && error.keepProcess !== false && !this.dead && !turn.calls.length) {
         // agy kept the session; a retry of the same request continues in it.
         this.expectedMessages = turn.baseHistory
         // the conversation's opening failed: its retry is that opening again,
@@ -5722,7 +5751,9 @@ class Proc {
       if (turn.promptInFlight || this.seeding) this.conn.notify("session/cancel", { sessionId })
       const reset = /(?:quota will reset after|resets in) ((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i.exec(fallback)?.[1]
       const message = `agy bridge: Antigravity safety pre-check was rate limited (code 429)${reset ? `. Your quota will reset after ${reset}.` : ""}`
-      this.fail(withReset(new AgentTurnError(message, "rate_limit_error"), message)).catch(() => {})
+      const error = withReset(new AgentTurnError(message, "rate_limit_error"), message)
+      parkFailed(this, turn, error)
+      this.fail(error).catch(() => {})
     }
     const scan = async () => {
       if (!cursor) return
@@ -5799,23 +5830,40 @@ class Proc {
       waited_ms: turn.promptSentAt != null ? Date.now() - turn.promptSentAt : null,
       detail,
     }, "no_capacity")
-    turn.fail(new AgentTurnError(`agy bridge: Antigravity has no capacity for this model now: ${detail}`, "overloaded_error"))
+    const error = new AgentTurnError(`agy bridge: Antigravity has no capacity for this model now: ${detail}`, "overloaded_error")
+    parkFailed(this, turn, error)
+    turn.fail(error)
     dropFromPool(this)
     this.stop().catch(() => {})
   }
 
   refuseTurn(turn, detail) {
     if (this.turn !== turn || turn.done) return
-    turn.fail(this.#formatAgentError(detail))
+    const error = this.#formatAgentError(detail)
+    parkFailed(this, turn, error)
+    turn.fail(error)
     dropFromPool(this)
     this.stop().catch(() => {})
   }
 
   timeoutTurn(turn, error) {
     if (this.turn !== turn || turn.done) return
+    parkFailed(this, turn, error, true)
     turn.fail(error)
     dropFromPool(this)
     this.stop().catch(() => {})
+  }
+
+  // agy can advance on "still running" before the client replies.
+  // Keep validating that batch until all results arrive, but never
+  // attach another generation's MCP sockets to its planned calls.
+  #advanceBatch(turn) {
+    if (turn.batchAdvanced) return
+    turn.batchAdvanced = true
+    const skipped = turn.toolBatch.filter(c => !c.mcpSeen).length
+    if (skipped) turn.batchSkipped = true
+    logBridgeEvent(this, turn, "batch_tools", "advanced", {}, { calls: turn.toolBatch.length, skipped })
+    if (turn.toolBatch.every(c => c.result)) turn.toolBatch = null
   }
 
   // Only after the ordinary 30ms window has collected real MCP requests.
@@ -5823,18 +5871,22 @@ class Proc {
   // until agy actually calls it. The registry still validates client results.
   planTools(turn, emitted, body) {
     if (turn.toolBatch || !emitted.length || turn !== this.turn || turn.done || turn.finalized ||
-      turn.steering || turn.cancelRequested || turn.events.length || this.historyInvalid || emitted.some(c => c.deferred) ||
-      turn.promptCount !== 1 || body.tool_choice?.disable_parallel_tool_use || body.parallel_tool_calls === false) {
-      // A skipped plan must not match a later generation's first call.
-      turn.toolPlanCursor = null
+      turn.steering || turn.cancelRequested || this.historyInvalid) return []
+    if (turn.events.length || emitted.some(c => c.deferred) ||
+      body.tool_choice?.disable_parallel_tool_use || body.parallel_tool_calls === false) {
+      skipToolPlan(turn.toolPlanCursor)
       return []
     }
     const before = turn.toolPlanCursor.step
     const calls = plannedTools(turn.toolPlanCursor, this, emitted, IDE_TOOL_PREFIX, clientToolInput)
     // Without a fresh row for a parallel group we cannot rule out seeing
     // its delayed transcript when the next generation starts.
-    if (emitted.length > 1 && turn.toolPlanCursor.step === before) turn.toolPlanCursor = null
+    if (emitted.length > 1 && turn.toolPlanCursor.step === before) turn.toolPlanCursor.skipNext = true
     if (!calls.length) return []
+    // agy can repeat a slow call to pick up its saved result. Sending
+    // that poll to the client as a fresh tool could execute it twice.
+    if (turn.calls.some(old => old.deferred && !old.lateDelivered &&
+      calls.some(call => matchesPlannedTool(call, old.name, old.arguments, true)))) return []
     for (const call of calls) {
       call.id = "toolu_" + randomUUID().replace(/-/g, "").slice(0, 24)
       call.mcpSeen = false
@@ -5845,6 +5897,7 @@ class Proc {
       toolCalls.set(call.id, { proc: this, turn, call })
     }
     turn.toolBatch = [...emitted, ...calls]
+    turn.batchAdvanced = false
     unparkSession(this.convKey, this.sessionId)
     logBridgeEvent(this, turn, "batch_tools", "planned", {}, { calls: turn.toolBatch.length, early: calls.length })
     return calls
@@ -5896,16 +5949,19 @@ class Proc {
     const restoredSummary = !!(turn.toolPlanCursor && tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary"))
     args = clientToolInput(tool, args)
     const signature = stableJSON(args)
-    const running = turn.calls.find((call) => call.deferred && !call.lateDelivered &&
-      call.name === name && stableJSON(call.arguments) === signature)
+    // A planned tool may retain the summary that agy stripped from the
+    // real call and its poll. Only ignore a summary we supplied ourselves.
+    const running = turn.calls.find((call) => call.deferred && !call.lateDelivered && call.name === name &&
+      (stableJSON(call.arguments) === signature || (call.batchDeferred && restoredSummary &&
+        matchesPlannedTool(call, name, args, true))))
     if (running) return this.#acceptWait(turn, running, socket)
     let planned
-    if (turn.toolBatch && turn.toolPlanCursor) {
+    if (turn.toolBatch && !turn.batchAdvanced && turn.toolPlanCursor) {
       const state = plannerState(turn.toolPlanCursor)
       if (state === "next") {
-        // Stop matching immediately. Leave the unconsumed batch in place
-        // to prevent resume, but let the client finish this live turn.
-        turn.toolPlanCursor = null
+        // Leave the cursor on the previous step until planTools checks
+        // the new generation against the calls the client actually gets.
+        this.#advanceBatch(turn)
       } else {
         planned = turn.toolBatch.find(c => !c.mcpSeen && matchesPlannedTool(c, name, args, restoredSummary))
         if (!planned || state !== "same") {
@@ -5926,6 +5982,8 @@ class Proc {
       rawResultKey: null,
       deferred: false,
       lateDelivered: false,
+      latePrompted: false, // the late result went in with a prompt of its own
+      answeredIn: null, // how many messages the request that brought its result had
       deadline: null,
       stillRunning: 0,
       clientSeen: false,
@@ -6044,6 +6102,7 @@ class Proc {
   async #deferCall(turn, call) {
     if (call.mcpResponded || call.result || turn.done || turn.finalized) return
     call.deferred = true
+    if (turn.toolBatch?.includes(call)) call.batchDeferred = true
     call.stillRunning++
     this.#respondMcp(call, { result: { content: [{ type: "text", text: stillRunningText(call) }], isError: false } })
   }
@@ -6146,7 +6205,7 @@ class Proc {
       delivered++
       if (call.mcpSeen !== false) this.#respondMcp(call, { result })
     }
-    if (turn.toolBatch?.every(c => c.mcpResponded)) turn.toolBatch = null
+    if (turn.toolBatch && (turn.batchAdvanced || turn.toolBatch.every(c => c.mcpResponded))) turn.toolBatch = null
     if (delivered > 0) {
       turn.lastToolStep = null
       turn.stepSeq++
@@ -6222,7 +6281,7 @@ class Proc {
       try { socket.destroy() } catch {}
     }
     turn.cancelledMcpSockets.clear()
-    if (turn.toolBatch) this.historyInvalid = true
+    if (turn.toolBatch || batchUncommitted(turn)) this.historyInvalid = true
     turn.steering = false
     turn.lastToolStep = null
     if (turn.stepsFile && turn.promptCount > 0 && !turn.stepUsageReconciled) {
@@ -6885,6 +6944,10 @@ function startHistoryGc(pluginOptions) {
 
 let parkedLoaded = false
 const unparked = new Set()
+// What the results of the sessions parked by this host were (rowsApart), by
+// session: hashes and sizes only, and only here, never in the state file, so
+// after a restart a session goes on only with its rows as they were.
+const parkedResults = new Map()
 
 function readStateFile() {
   try {
@@ -6995,6 +7058,7 @@ function park(proc) {
 function parkStep(proc) {
   if (!proc.sessionId || !proc.hasSentFirstTurn || proc.historyInvalid || proc.dead || proc.stopping ||
     proc.retiring || !proc.turn || !Array.isArray(proc.expectedMessages) || !proc.expectedMessages.length) return false
+  if (proc.turn.toolBatch || batchUncommitted(proc.turn)) return false
   writeParked(proc, true)
   return true
 }
@@ -7015,6 +7079,16 @@ function writeParked(proc, midTurn, rebase = null, keepFolder = true) {
   parked.delete(proc.convKey)
   unparked.delete(proc.convKey)
   const held = rebase?.rows ?? proc.expectedMessages
+  const at = Date.now()
+  parkedResults.delete(proc.sessionId)
+  // a step's own results come within the turn, never after a client's cut
+  if (!midTurn) {
+    const { hash, results } = rowsApart(held)
+    const request = rebase ? rowsApart(rebase.messages) : null
+    parkedResults.set(proc.sessionId, { at, held: hash, request: request?.hash, results: request?.results ?? results })
+    while (parkedResults.size > MAX_PARKED) parkedResults.delete(parkedResults.keys().next().value)
+  }
+  const cleared = (proc.cleared ?? 0) + (rebase?.cleared ?? 0)
   parked.set(proc.convKey, {
     key: proc.convKey,
     sessionId: proc.sessionId,
@@ -7037,11 +7111,13 @@ function writeParked(proc, midTurn, rebase = null, keepFolder = true) {
     ...rebase ? {
       rebase: true, count: rebase.rows.length, beyond: !!rebase.beyond,
       requestHash: digest(historyKey(rebase.messages)), requestCount: rebase.messages.length,
+      ...rebase.failed ? { failed: rebase.failed, requestBlocks: contentBlocks(rebase.messages.at(-1)).length } : {},
       stopping: true, holder: { pid: proc.child?.pid ?? null, host: HOST_ID },
       workspaceOwner: proc.workspaceOwner,
     }
       : midTurn ? { midTurn: true, count: proc.expectedMessages.length } : {},
-    at: Date.now(),
+    ...cleared ? { cleared } : {},
+    at,
   })
   while (parked.size > MAX_PARKED) parked.delete(parked.keys().next().value)
   saveParked()
@@ -7062,10 +7138,11 @@ function samePrefix(rows, messages, count) {
 // the session was last known to hold (expectedMessages, the step's model
 // output included), or a row boundary a step recorded (turn.rowMarks: the
 // turn's prompt, each step's results). Null when none is shared.
-function sessionPrefix(proc, turn, messages, limit) {
+// `held` maps such rows to how the client has them now (withClearedLines).
+function sessionPrefix(proc, turn, messages, limit, held = (rows) => rows) {
   let best = 0
   let from = null
-  const expected = Array.isArray(proc.expectedMessages) ? proc.expectedMessages : []
+  const expected = Array.isArray(proc.expectedMessages) ? held(proc.expectedMessages) : []
   // a prefix that matches has matching prefixes below it: the longest by halves
   let lo = 0
   let hi = Math.min(expected.length, limit)
@@ -7078,7 +7155,8 @@ function sessionPrefix(proc, turn, messages, limit) {
   const marks = (Array.isArray(turn?.rowMarks) ? turn.rowMarks : [])
     .filter((rows) => rows.length > best && rows.length <= limit)
     .sort((a, b) => b.length - a.length)
-  for (const rows of marks) {
+  for (const mark of marks) {
+    const rows = held(mark)
     if (samePrefix(rows, messages, rows.length)) {
       [best, from] = [rows.length, rows]
       break
@@ -7149,7 +7227,7 @@ async function rebaseHolderGone(resume) {
 // client's history begins with, and the next acquire resumes it in its own
 // folder and sends what the client has after them (renderRebasedParts).
 // False when there are no such rows; the caller then replays, as before.
-function parkRebase(proc, turn, messages, history, opts, convKey, verifiedBatch = null) {
+function parkRebase(proc, turn, messages, history, opts, convKey, failed = null, verifiedBatch = null) {
   if (!proc.resumable || !proc.sessionId || !proc.hasSentFirstTurn || proc.historyInvalid || proc.seeding ||
     proc.dead || proc.stopping || proc.retiring || proc.convKey !== convKey ||
     proc.workDir !== opts.workDir || proc.media !== opts.media || proc.search !== !!opts.search ||
@@ -7160,7 +7238,7 @@ function parkRebase(proc, turn, messages, history, opts, convKey, verifiedBatch 
   // its calls and then failed, a call the bridge answered itself): the
   // session went on from them, and a rebased prompt would send them again
   // as if new.
-  if (turn?.steering || turn?.calls?.some((call) => call.mcpResponded && !call.marked)) return null
+  if (turn?.steering || batchUncommitted(turn) || turn?.calls?.some((call) => call.mcpResponded && !call.marked)) return null
   // A user steer can resume before an untouched batch. The assistant row
   // includes tools agy hasn't requested, so never park at that row.
   if (turn?.toolBatch && (turn.toolBatch !== verifiedBatch ||
@@ -7168,19 +7246,81 @@ function parkRebase(proc, turn, messages, history, opts, convKey, verifiedBatch 
   // Do not rebase onto an overfull or looping session when the client folded
   // earlier history to free context (plugins#2490): resuming the same ACP
   // session keeps every folded turn in agy and repeats the compaction loop.
-  if (isClientFoldForRebase(proc, history, turn) && !proc.canReuseAcrossFold(history)) return null
+  // An older result the client took out in place is the session's still.
+  const cleared = clearedSince(proc, messages)
+  const held = (rows) => cleared ? withClearedLines(rows, cleared.lines) : rows
+  const holding = cleared
+    ? { turn: proc.turn, historyInvalid: proc.historyInvalid, expectedMessages: held(proc.expectedMessages) } : proc
+  if (isClientFoldForRebase(holding, history, turn) && !proc.canReuseAcrossFold(history)) return null
   // the rows may reach into the request's own last messages (the results
   // agy already took), never all of them: something must follow
-  const rows = turn?.toolBatch ? turn.rowMarks?.at(-1) : sessionPrefix(proc, turn, messages, messages.length - 1)
+  const rows = turn?.toolBatch ? turn.rowMarks?.at(-1) : sessionPrefix(proc, turn, messages, messages.length - 1, held)
   if (!rows) return null
   if (turn?.toolBatch && (!rows.length || rows.length >= history.length || !sameHistory(rows, messages.slice(0, rows.length)))) return null
   if (rebaseTailTooBig(messages, rows.length, history.length)) return null
+  // A row whose results stand elsewhere in the session, or nowhere yet: those
+  // of a call that outran agy's deadline (deferCall), which agy hasn't taken
+  // or was handed in a prompt after the row. The note a resumed session opens
+  // with would have the model pass them over.
+  if (turn?.calls?.some((call) => call.deferred && call.answeredIn != null && call.answeredIn <= rows.length && (!call.lateDelivered || call.latePrompted))) return null
+  // So with results an earlier turn left for this one's prompt (lateUnsent):
+  // the rows must go past that prompt, into what the model said to it.
+  if (turn?.openedLate && !rows.slice(turn.baseHistory.length).some((row) => row.role === "assistant")) return null
   // the session holds a step past the rows the client never kept
-  const expected = Array.isArray(proc.expectedMessages) ? proc.expectedMessages : []
+  const expected = Array.isArray(proc.expectedMessages) ? held(proc.expectedMessages) : []
   const beyond = rows.length < expected.length || !samePrefix(expected, rows, rows.length)
-  writeParked(proc, false, { rows, beyond, messages })
+  writeParked(proc, false, { rows, beyond, messages, failed, cleared: cleared?.size })
   proc.rebaseParked = true
   return rows
+}
+
+// Whether a turn's error says only that Antigravity didn't answer for now: a
+// quota or rate limit (429), no capacity (503) or its own time limit (504).
+// Not one that may be about the conversation itself (a 400, a 500, a content
+// filter, a reply that ended empty twice), which a new session may get past,
+// nor one about the sign-in or the account.
+function failsForNow(error) {
+  if (!(error instanceof AgentTurnError) || error.keepProcess === false) return false
+  if (error.kind === "rate_limit_error" || error.kind === "overloaded_error") return true
+  return error.kind === "api_error" && ([503, 504].includes(error.httpStatus) || /\((?:code|HTTP) 50[34]\)/.test(error.message))
+}
+
+// The client's last messages answer the model's tool calls.
+function endsWithResults(messages) {
+  return Array.isArray(messages) && trailingMessages({ messages }).messages
+    .some((message) => Array.isArray(message.content) && message.content.some((block) => block?.type === "tool_result"))
+}
+
+// How often in a row a session is gone on with after its turn failed.
+const FAILED_TRIES = 8
+
+// A turn that failed for now (failsForNow), or that agy never ended
+// (timedOut), is parked at its request before its agy is stopped, as a
+// session a request left is (parkRebase): the same request come again, or the
+// user's next message after it, resumes the session and brings only what
+// follows the rows it holds. Before, its session was dropped with its agy, and
+// each further try sent the whole conversation again into a new one.
+// What comes again stands in the session twice, so once those copies are over
+// half the conversation a new session is opened, and so it is when the session
+// itself may be the trouble: FAILED_TRIES failures in a row, or a turn agy
+// never ended in a session gone on with already.
+function parkFailed(proc, turn, error, timedOut = false) {
+  if (proc.turn !== turn || turn.done || turn.cancelRequested || proc.rebaseParked) return false
+  // a call the client has still to answer: its results come back to that
+  if (turn.hasPendingMcp()) return false
+  if (!timedOut && !failsForNow(error)) return false
+  const messages = proc.expectedMessages
+  if (!Array.isArray(messages) || messages.length < 2) return false
+  const { history } = trailingMessages({ messages })
+  const size = (rows) => Buffer.byteLength(JSON.stringify(rows))
+  const tries = (proc.failed?.tries ?? 0) + 1
+  const bytes = (proc.failed?.bytes ?? 0) + size(messages.slice(history.length))
+  if (tries >= FAILED_TRIES || (timedOut && tries > 1) || bytes * 2 > size(messages)) return false
+  const rows = parkRebase(proc, turn, messages.slice(), history, proc, proc.convKey, { tries, bytes })
+  if (!rows) return false
+  proc.forgetCalls(turn)
+  logSessionEvent(proc, proc.sessionReason ?? null, { rows: rows.length, messages: messages.length, tries, timed_out: timedOut }, "failed_kept")
+  return true
 }
 
 // Only a folder this bridge makes: the state file is never a way to run agy
@@ -7193,13 +7333,25 @@ function resumeWorkspace(workspace) {
 }
 
 // A rebase entry (parkRebase) is the request's that left the session: the
-// messages go on from all of it.
-function rebaseRequestTakes(entry, opts) {
+// messages go on from all of it. After a turn that failed (parkFailed) the
+// user's next message may stand in the request's own last one, after what it
+// had (requestBlocks): a client joins two user messages in a row.
+function rebaseRequestTakes(entry, opts, clearedIn) {
   const messages = opts.messages
-  return Array.isArray(messages) && Number.isSafeInteger(entry.count) && entry.count >= 1 &&
-    entry.count < messages.length && Number.isSafeInteger(entry.requestCount) &&
-    entry.requestCount >= entry.count && entry.requestCount <= messages.length &&
-    entry.requestHash === digest(historyKey(messages.slice(0, entry.requestCount)))
+  if (!Array.isArray(messages) || !Number.isSafeInteger(entry.count) || entry.count < 1 ||
+    entry.count >= messages.length || !Number.isSafeInteger(entry.requestCount) ||
+    entry.requestCount < entry.count || entry.requestCount > messages.length) return false
+  const request = messages.slice(0, entry.requestCount)
+  const same = (rows) => entry.requestHash === digest(historyKey(rows)) || clearedIn(rows, "request") != null
+  if (same(request)) return true
+  const last = request.at(-1)
+  const blocks = contentBlocks(last)
+  if (!(entry.requestBlocks >= 1) || entry.requestBlocks >= blocks.length) return false
+  return same([...request.slice(0, -1), { ...last, content: blocks.slice(0, entry.requestBlocks) }])
+}
+
+function contentBlocks(message) {
+  return Array.isArray(message?.content) ? message.content : [{ type: "text", text: String(message?.content ?? "") }]
 }
 
 // Why no parked session was taken goes in `miss.reason`: counts and names
@@ -7226,12 +7378,26 @@ function takeParked(convKey, opts, miss = {}) {
     miss.reason = "none"
     return null
   }
+  // How much of the rows the session was parked at the client took out since,
+  // by the line it left (clearedResults); null when that isn't all that
+  // changed, or is too much for the session to go on.
+  const apart = parkedResults.get(entry.sessionId)
+  const before = Number.isSafeInteger(entry.cleared) && entry.cleared > 0 ? entry.cleared : 0
+  const clearedIn = (rows, name) => {
+    if (apart?.at !== entry.at) return null
+    const now = rowsApart(rows, apart.results)
+    return now.cleared && now.hash === apart[name] && clearedFits(before + now.cleared, opts.messages ?? rows, opts.instructions)
+      ? now.cleared : null
+  }
+  // the size, 0 when nothing came out; null when these aren't the rows
+  const parkedAt = (rows) => sameParkedHistory(entry, rows) ? 0 : clearedIn(rows, "held")
   // a rebase entry stays for the request it is for
-  if (entry.rebase && !rebaseRequestTakes(entry, opts)) {
+  if (entry.rebase && !rebaseRequestTakes(entry, opts, clearedIn)) {
     miss.reason = "rebase"
     return null
   }
   parked.delete(key)
+  parkedResults.delete(entry.sessionId)
   unparked.add(key)
   const saved = saveParked()
   miss.reason = Date.now() - entry.at > RESUME_TTL_MS ? "expired"
@@ -7259,7 +7425,8 @@ function takeParked(convKey, opts, miss = {}) {
   // shares those too).
   if (entry.rebase) {
     const prefix = opts.messages.slice(0, entry.count)
-    if (!sameParkedHistory(entry, prefix)) {
+    const cleared = parkedAt(prefix)
+    if (cleared == null) {
       miss.reason = "history"
       return null
     }
@@ -7278,6 +7445,8 @@ function takeParked(convKey, opts, miss = {}) {
       sessionId: entry.sessionId, expectedMessages: prefix, workspace, restartNote, rebase: true, beyond: entry.beyond !== false,
       holder: entry.holder ?? null,
       workspaceOwner: entry.workspaceOwner,
+      cleared: before + cleared,
+      failed: Number.isSafeInteger(entry.failed?.tries) && Number.isSafeInteger(entry.failed?.bytes) ? entry.failed : null,
     }
   }
   // A step parked mid-turn is taken only by its results: the request goes
@@ -7293,13 +7462,39 @@ function takeParked(convKey, opts, miss = {}) {
       miss.reason = "history"
       return null
     }
-    return { sessionId: entry.sessionId, expectedMessages: prefix, workspace, restartNote, step: true }
+    return { sessionId: entry.sessionId, expectedMessages: prefix, workspace, restartNote, step: true, cleared: before }
   }
-  if (!sameParkedHistory(entry, opts.history)) {
+  const cleared = parkedAt(opts.history)
+  if (cleared == null) {
     miss.reason = "history"
     return null
   }
-  return { sessionId: entry.sessionId, expectedMessages: opts.history, workspace, restartNote }
+  return { sessionId: entry.sessionId, expectedMessages: opts.history, workspace, restartNote, cleared: before + cleared }
+}
+
+// Rows by a hash with each tool result in it as a hash of its own, so that a
+// parked session is known by its rows though the client took some results out
+// since: such a line (isClearedNote) smaller than what `were` has for the same
+// call counts as what was there, its size as cleared. Tool inputs aside, as
+// sameParkedHistory has them, with the calls' ids and names as they were.
+function rowsApart(rows, were = null) {
+  const results = new Map()
+  let cleared = 0
+  const apart = rows.map((message) => !Array.isArray(message?.content) ? message : {
+    ...message,
+    content: message.content.map((block) => {
+      if (block?.type !== "tool_result") return block
+      let now = { hash: digest(stableJSON(historyBlock(block, new Map()).content)), size: resultSize(block.content) }
+      const was = were?.get(block.tool_use_id)
+      if (was && was.size > now.size && isClearedNote(block.content)) {
+        cleared += was.size - now.size
+        now = was
+      }
+      results.set(block.tool_use_id, now)
+      return { ...block, content: now.hash }
+    }),
+  })
+  return { hash: digest(`${toolUseIdentitiesKey(rows)}\n${historyDigest(stripToolUseInputs(apart))}`), results, cleared }
 }
 
 function sameParkedHistory(entry, history) {
@@ -7995,7 +8190,8 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   // traced to the check that failed (#1058). Counts only, never content.
   proc.sessionReason = why
   proc.resumedStep = !!(proc.resumed && resume?.step)
-  proc.resumedRebase = proc.resumed && resume?.rebase ? { beyond: resume.beyond } : null
+  proc.resumedRebase = proc.resumed && resume?.rebase ? { beyond: resume.beyond, failed: !!resume.failed } : null
+  proc.failed = proc.resumed && resume?.failed ? { ...resume.failed } : null
   logSessionEvent(proc, why, {
     fresh: !!isFreshConversation, resumed: !!proc.resumed, spare: !!spare,
     parked: !!resume, history: Array.isArray(opts.history) ? opts.history.length : null,
@@ -8619,6 +8815,79 @@ function compactedEarlierHistory(expected, actual) {
     sameHistory(stripToolUseInputs(mine), stripToolUseInputs(tail))
 }
 
+// A client can take an old tool result out of its chat in place and leave
+// one line in brackets for it: Oh My Pi, at the end of every prompt, the
+// older read of a file it read again ("[Superseded by a newer read of this
+// file]"); others an old one ("[Old tool result content cleared]"). agy
+// holds the result whole, so its session goes on as if the client did, while
+// all it holds that the client took out (added up over the session's turns)
+// is at most CLEARED_SHARE of the client's chat; before, each such prompt
+// opened a new session and the whole chat went into it. More than that is a
+// client making its context smaller: a new session with the smaller chat
+// opens, as agy would send all of it again on every step. agy-tui has the
+// same rule (clearedBy there). Sizes are in tokens, as estimated.
+const CLEARED_SHARE = 0.25
+const CLEARED_NOTE = /^\[\p{L}[^\n[\]]{0,200}\]$/u
+
+function isClearedNote(content) {
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : content
+  return typeof text === "string" && text.length <= 210 && CLEARED_NOTE.test(text)
+}
+
+function resultSize(content) {
+  return estimateInputTokens({ messages: [{ content }] })
+}
+
+// The results of `rows` the client has such a line for in `messages`: the
+// line by call id, and how much came out. Null when there is none.
+function clearedResults(rows, messages) {
+  if (!Array.isArray(rows) || !Array.isArray(messages)) return null
+  const lines = new Map()
+  for (const message of messages) {
+    if (message?.role !== "user" || !Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block?.type === "tool_result" && block.tool_use_id && isClearedNote(block.content)) lines.set(block.tool_use_id, block.content)
+    }
+  }
+  if (!lines.size) return null
+  const cleared = new Map()
+  let size = 0
+  for (const message of rows) {
+    if (message?.role !== "user" || !Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block?.type !== "tool_result" || !lines.has(block.tool_use_id)) continue
+      const line = lines.get(block.tool_use_id)
+      const out = resultSize(block.content) - resultSize(line)
+      if (out <= 0) continue
+      cleared.set(block.tool_use_id, line)
+      size += out
+    }
+  }
+  return cleared.size ? { lines: cleared, size } : null
+}
+
+// `rows` as the client has them now, with its lines in place of the results.
+function withClearedLines(rows, lines) {
+  return rows.map((message) => !Array.isArray(message?.content) ? message : {
+    ...message,
+    content: message.content.map((block) => block?.type === "tool_result" && lines.has(block.tool_use_id)
+      ? { ...block, content: lines.get(block.tool_use_id) }
+      : block),
+  })
+}
+
+function clearedFits(size, messages, instructions) {
+  return size <= estimateInputTokens({ system: instructions, messages }) * CLEARED_SHARE
+}
+
+// What the client took out of the session's rows since its last request
+// (clearedResults), when with all it took out before the session still goes
+// on; null when nothing came out, or too much.
+function clearedSince(proc, messages) {
+  const out = clearedResults(proc.expectedMessages, messages)
+  return out && clearedFits((proc.cleared ?? 0) + out.size, messages, proc.instructions) ? out : null
+}
+
 // Returns "exact" when `messages` matches `proc`'s live history without a
 // client fold, "fold" when it matches via compactedEarlierHistory and the
 // session is allowed to continue across the fold, or null on mismatch.
@@ -8632,30 +8901,34 @@ function historyMatchKind(proc, messages) {
   // id of a key's form (sess-abcdefgh, sess-qrstuvwx) for one key
   // re-shaped, and go on in the other conversation's session (plugins#1757).
   if (proc.siblingHistories?.length && proc.siblingHistories.includes(historyDigest(messages))) return null
+  // an older tool result the client took out in place is the session's still
+  const cleared = clearedSince(proc, messages)
+  const expected = cleared ? withClearedLines(proc.expectedMessages, cleared.lines) : proc.expectedMessages
+  if (cleared && sameHistory(expected, messages)) return "exact"
   // magpie's masking can mask a text the session already has differently
   // on a later request: the local model that missed it under load (the
   // rules masked it alone) reads it for a later one, and a value in an
   // earlier message becomes a {{KIND_xxxxxxxx}} placeholder. The history
   // is the same one, so the session holds (yetone/magpie#7223).
-  if (sameHistoryUpToMasking(proc.expectedMessages, messages)) return "exact"
+  if (sameHistoryUpToMasking(expected, messages)) return "exact"
   // A proxy between the client and magpie (billion-context's nudge) can
   // add text after a step's tool results for one request; the client never
   // had it, so the next request's history goes on without it
   // (yetone/magpie#7223).
-  if (droppedOneRequestText(proc.expectedMessages, messages)) return "exact"
+  if (droppedOneRequestText(expected, messages)) return "exact"
   // A client can hoist the images a tool returned (and their captions)
   // into the tool result's user row for one request, then store the row
   // without them (plugins#1556, OMP in #1447). agy saw them once, as that
   // request had them; the rest of the history is the session's own.
-  if (droppedHoistedToolImages(proc.expectedMessages, messages)) return "exact"
+  if (droppedHoistedToolImages(expected, messages)) return "exact"
   // A hook between the client and agy (magpie's gateway hooks) can add a
   // whole <system-reminder> or <system_message> to a plain user turn for
   // one request (plugins#1556).
-  if (droppedOneRequestReminder(proc.expectedMessages, messages)) return "exact"
+  if (droppedOneRequestReminder(expected, messages)) return "exact"
   // Gemini CLI collapses older tool results in place once its history is
   // large: a long output to its first 2 KiB and a notice of what it left
   // out, images taken out (plugins#2276). agy holds them whole.
-  if (collapsedOlderToolOutputs(proc.expectedMessages, messages)) return "exact"
+  if (collapsedOlderToolOutputs(expected, messages)) return "exact"
   // Clients such as Claude Code canonicalize tool_use.input when they
   // persist history (e.g. filling default replace_all: false). The live
   // session still has the model-issued arguments. historyKey already
@@ -8663,21 +8936,21 @@ function historyMatchKind(proc, messages) {
   // historyKey miss) requires the raw tool_use id+name sequence to line
   // up before ignoring input values. An exact match can still succeed if
   // only ids changed and inputs did not.
-  if (sameToolUseIdentities(proc.expectedMessages, messages)) {
-    const expectedStripped = stripToolUseInputs(proc.expectedMessages)
+  if (sameToolUseIdentities(expected, messages)) {
+    const expectedStripped = stripToolUseInputs(expected)
     const actualStripped = stripToolUseInputs(messages)
     if (sameHistory(expectedStripped, actualStripped) ||
       sameHistoryUpToMasking(expectedStripped, actualStripped)) return "exact"
   }
   // magpie's image-slim swaps an earlier image for its placeholder text; agy
   // has that image already, so the history it has is otherwise as it was.
-  if (sameHistoryUpToImages(proc.expectedMessages, messages)) return "exact"
+  if (sameHistoryUpToImages(expected, messages)) return "exact"
   // Clients such as Kelivo store only the assistant's final text and omit
   // server_tool_use / web_search_tool_result / web_fetch_tool_result blocks
   // that this live session already produced; gated on a session that
   // searches with agy's own search_web, or one that had a hosted tool (a
   // client's own web_fetch).
-  if ((proc.search || proc.serverToolsSeen) && sameHistoryUpToServerTools(proc.expectedMessages, messages)) return "exact"
+  if ((proc.search || proc.serverToolsSeen) && sameHistoryUpToServerTools(expected, messages)) return "exact"
   // A client that compacts its own context (billion-context in DeepSeek
   // Harness) folds earlier messages into a summary the live session never
   // saw. agy still holds those messages whole, so the session holds as long
@@ -8687,7 +8960,7 @@ function historyMatchKind(proc, messages) {
   // already near the window, or folding on consecutive turns, goes on
   // reporting its old context and traps auto-compacting clients in a loop
   // (plugins#2490). That one starts over from the folded history instead.
-  if (!compactedEarlierHistory(proc.expectedMessages, messages)) return null
+  if (!compactedEarlierHistory(expected, messages)) return null
   const canReuse = typeof proc.canReuseAcrossFold === "function" ? proc.canReuseAcrossFold(messages) : true
   return canReuse ? "fold" : null
 }
@@ -10416,6 +10689,12 @@ function toolStepRequestDigest({ trailing, matches, results, workDir, instructio
   }))
 }
 
+// Later plans are independent, but a resume point must not include an
+// action agy skipped or a late result that agy has yet to receive.
+function batchUncommitted(turn) {
+  return turn?.batchSkipped || (turn?.batchTools && turn.calls.some(call => call.batchDeferred && !call.lateDelivered))
+}
+
 // Magpie fills an absent result with this error in pairToolBlocks. There
 // is still no client result to give a planned call that may have run.
 const MISSING_BATCH_RESULT = "[The result of this tool call is unavailable: the turn was interrupted.]"
@@ -10427,7 +10706,7 @@ function matchPendingBatch(proc, history, ordinary, meta) {
   const batch = turn.toolBatch
   const expected = proc.expectedMessages
   const last = history.at(-1)
-  if (!turn.toolPlanCursor || turn.attached || turn.steering || turn.cancelRequested || turn.done || turn.finalized ||
+  if (turn.attached || turn.steering || turn.cancelRequested || turn.done || turn.finalized ||
     proc.historyInvalid || !sameSessionScope(proc, meta.sessionScope) || !Array.isArray(expected) ||
     last?.role !== "assistant" || !Array.isArray(last.content)) return null
   const shown = lastAssistantCalls(expected)
@@ -12365,15 +12644,17 @@ function rebaseAnchor(rows) {
 // `after`, and, when `anchor` is given (those rows), steps of
 // its own past them that the client never kept: the prompt says where the
 // two part. What the client has after the rows goes in as the replay
-// renders it, with the request's own messages as the current turn.
-function renderRebasedParts(after, currentCount, anchor = null) {
+// renders it, with the request's own messages as the current turn. failed: a
+// step that failed for now left them there (parkFailed), not the user.
+function renderRebasedParts(after, currentCount, anchor = null, failed = false) {
   const count = Math.max(0, Math.min(currentCount, after.length))
   const tail = after.slice(0, after.length - count)
   const current = after.slice(after.length - count)
   const hasResults = current.some((message) => Array.isArray(message.content) &&
     message.content.some((block) => block?.type === "tool_result"))
   const note = anchor
-    ? `Everything in this session after ${rebaseAnchor(anchor)} is not in the client's conversation (the user interrupted or rewrote it); treat it as never done. `
+    ? `Everything in this session after ${rebaseAnchor(anchor)} ${failed ? "was cut off before it was done"
+      : "is not in the client's conversation (the user interrupted or rewrote it)"}; treat it as never done. `
     : ""
   if (!tail.length) {
     const parts = hasResults ? renderResumedStepParts(current) : renderContinuedTurnParts(current)
@@ -14092,10 +14373,10 @@ async function beginTurn(proc, history, body, callerWorkDir, workDir, model, sel
     proc.resumedStep = false
     baseParts = renderResumedStepParts(messages.slice(history.length))
   } else if (!isFirstTurn && proc.resumedRebase) {
-    const { beyond } = proc.resumedRebase
+    const { beyond, failed } = proc.resumedRebase
     proc.resumedRebase = null
     baseParts = renderRebasedParts(messages.slice(history.length), trailingMessages(body).messages.length,
-      beyond ? history : null)
+      beyond ? history : null, failed)
   } else if (!isFirstTurn) {
     baseParts = renderContinuedTurnParts(flattened
       ? [flattened, ...messages.slice(1)]
@@ -15263,7 +15544,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                     // the same session, resumed at the rows it shares with
                     // the client, instead of a new one (parkRebase)
                     const rebaseRows = dropReason === "prefill" ? null
-                      : parkRebase(proc, turn, body.messages, dropHistory, acquireOpts, proc.convKey,
+                      : parkRebase(proc, turn, body.messages, dropHistory, acquireOpts, proc.convKey, null,
                         dropReason === "interrupted" && historyMatches ? verified?.batch : null)
                     if (turn.toolBatch) logBridgeEvent(proc, turn, "batch_tools", rebaseRows ? "parked" : "replay", acquireOpts, {
                       calls: turn.toolBatch.length, drop_reason: dropReason,
