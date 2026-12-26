@@ -207,31 +207,33 @@ After the first MCP call the bridge checks the current session's
 All must qualify. Requests disabling parallel tools, ordered calls, native
 or hosted tools, and incomplete or ambiguous plans keep the normal flow.
 Return all results together by tool call ID. The bridge holds each result
-until agy requests the same tool and arguments in that generation. If the
-generation can no longer be verified, the bridge reports an MCP error
-instead of asking the client to repeat a potentially completed action.
+until agy requests the same tool and arguments. Unexpected real calls take
+the ordinary MCP path. A temporarily unreadable plan does not reissue an
+outstanding action whose result the bridge already holds.
 
 Keep the original IDs on both calls and results. The client can reorder
-calls or results when IDs, names and arguments agree. For rewritten IDs
-the bridge requires a unique tool name in the batch and matching arguments.
+calls or results when IDs, names and arguments agree. For rewritten IDs,
+the ordinary history matcher can pair calls by name, arguments and order,
+including multiple calls to the same tool.
 A gateway may already have paired results by position if IDs went missing.
 Leave batching off if your client cannot keep same-name calls and results paired.
 
-When the bridge detects missing, duplicate or ambiguous entries in the
-pending batch, it returns HTTP 409 and keeps the turn waiting. Resubmit the
-complete saved results before the turn expires. Do not run the tools again.
+When the batch does not match, the usual result handling and history
+recovery apply. Batching adds no errors of its own. Existing conflicts,
+such as different results for the same ID, still apply. After a partial
+reply, an unanswered real call may appear again with its existing ID.
+Return the saved result for that ID without running the action again.
 If a new instruction accompanies the results and agy has taken none of
 them, the bridge tries to resume from the last confirmed history before
 the batch. It falls back to replay when it cannot safely resume.
 
-If agy moves on while waiting for results, the previous batch still has to
-pass the same checks. Once the client supplies the saved results, the bridge
-checks each new plan independently. Polls for slow tools are never sent
+If agy moves on while waiting for results, the bridge checks each new
+plan independently. Polls for slow tools are never sent
 early as new operations. If agy skips a planned call, the turn can continue
 but the bridge will not save the unconfirmed history for resumption.
 
 Look for `"action":"batch_tools"` in `[agy-bridge]` logs to see the
-planning, matching, rejection and recovery decisions. `advanced` means
+planning, matching, fallback and recovery decisions. `advanced` means
 agy moved to a new generation. `skipped` counts calls in the previous
 batch that never reached MCP.
 

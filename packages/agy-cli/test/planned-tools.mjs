@@ -245,26 +245,55 @@ async function unverifiableCallback(base, change) {
       await agent.tool("Read", { path: "/a" })
       append(kit, agent.sessionId, { ...original, ...change })
       second = await agent.tool("Edit", edit.args)
-      await agent.text("stopped")
+      await agent.text("done")
     })
     const body = baseBody({ tools: [READ_TOOL, { ...READ_TOOL, name: "Edit" }] })
     const first = await readSse(await kit.request(body))
     assert.deepEqual(first.content.map(c => c.name), ["Read", "Edit"])
-    const done = await readSse(await kit.request(continueWithToolResults(body, first)))
+    const saved = continueWithToolResults(body, first, c => "saved " + c.input.path)
+    const done = await readSse(await kit.request(saved))
     assert.equal(done.stopReason, "end_turn")
-    assert.match(second.error.message, /cannot verify/)
+    assert.equal(second.error, undefined)
+    assert.equal(second.result.content[0].text, "saved /b")
+    assert.deepEqual(done.content.map(c => c.text), ["done"])
     assert.equal(kit.turns[0].proc.historyInvalid, true)
+    assert.equal(kit.turns[0].proc.canPark(), false)
   })
 }
 
-test("an unverifiable callback cannot send the client the same action twice", () =>
+test("an unfinished transcript cannot reissue a saved edit or fail its callback", () =>
   unverifiableCallback(plan, { status: "RUNNING" }))
-test("a changed timestamp at the same step without response_id invalidates the held result", () =>
+test("a changed timestamp at the same step keeps the saved edit but prevents resume", () =>
   unverifiableCallback(timedPlan, { created_at: "2026-01-01T00:00:01Z" }))
-test("a changed response_id cannot fall back to the same timestamp", () =>
+test("a changed response_id at the same step keeps the saved edit but prevents resume", () =>
   unverifiableCallback({ ...timedPlan, response_id: "g1" }, { response_id: "g2" }))
-test("a changed tool list at the same step without response_id invalidates the held result", () =>
+test("a changed tool list at the same step keeps the saved edit but prevents resume", () =>
   unverifiableCallback(timedPlan, { tool_calls: [read("/different"), edit] }))
+
+test("an unexpected real call goes to the client without reissuing a pending edit", async () => {
+  await withKit(async (kit) => {
+    const replies = []
+    kit.prompts.push(async (agent) => {
+      append(kit, agent.sessionId, { ...plan, tool_calls: [read("/a"), edit] })
+      for (const [name, path] of [["Read", "/a"], ["Edit", "/other"], ["Edit", "/b"]]) {
+        const reply = await agent.tool(name, { path })
+        replies.push(reply.result?.content[0].text)
+      }
+      await agent.text("done")
+    })
+    const body = baseBody({ tools: [READ_TOOL, { ...READ_TOOL, name: "Edit" }] })
+    const first = await readSse(await kit.request(body))
+    assert.deepEqual(first.content.map(c => c.input.path), ["/a", "/b"])
+    const saved = continueWithToolResults(body, first, c => "saved " + c.input.path)
+    const next = await readSse(await kit.request(saved))
+    assert.deepEqual(next.content.map(c => [c.name, c.input.path]), [["Edit", "/other"]])
+    assert.notEqual(next.content[0].id, first.content[1].id)
+    const done = await readSse(await kit.request(continueWithToolResults(saved, next, () => "other result")))
+    assert.equal(done.stopReason, "end_turn")
+    assert.deepEqual(replies, ["saved /a", "other result", "saved /b"])
+    assert.equal(kit.promptSerial, 1)
+  })
+})
 
 test("batching leaves hosted web fetches with the bridge", async () => {
   const magpie = { askedOnlySearches: true, option: (_, key) => ["native_web_fetch", "batch_tools"].includes(key) ? true : undefined }
@@ -283,21 +312,24 @@ test("batching leaves hosted web fetches with the bridge", async () => {
   }, { magpie })
 })
 
-test("an incomplete batch answers neither tool and a complete retry succeeds", async () => {
-  await withKit(async (kit) => {
-    const replies = serialReads(kit)
-    const body = baseBody()
-    const first = await readSse(await kit.request(body))
-    assert.equal(first.content.length, 2)
-    const partial = continueWithToolResults(body, first, () => "discard")
-    partial.messages.at(-1).content.pop()
-    assert.equal((await kit.request(partial)).status, 409)
-    assert.deepEqual(replies, [])
-    const next = continueWithToolResults(body, first, c => c.input.path)
-    assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
-    assert.deepEqual(replies, ["/a", "/b"])
+for (const missing of [0, 1]) {
+  test(`a partial reply waits for just the real MCP call without a result (missing=${missing})`, async () => {
+    await withKit(async (kit) => {
+      const replies = serialReads(kit)
+      const body = baseBody()
+      const first = await readSse(await kit.request(body))
+      assert.equal(first.content.length, 2)
+      const partial = continueWithToolResults(body, first, c => c.input.path)
+      partial.messages.at(-1).content.splice(missing, 1)
+      const next = await readSse(await kit.request(partial, { signal: AbortSignal.timeout(5000) }))
+      assert.deepEqual(next.content.map(c => c.id), [first.content[missing].id])
+      const final = continueWithToolResults(partial, next, c => c.input.path)
+      assert.equal((await readSse(await kit.request(final))).stopReason, "end_turn")
+      assert.deepEqual(replies, ["/a", "/b"])
+      assert.equal(kit.promptSerial, 1)
+    })
   })
-})
+}
 
 for (const renamed of [false, true]) {
   test(`reordered planned calls keep the client's history for the next prompt (renamed=${renamed})`, async () => {
@@ -335,7 +367,7 @@ for (const [why, change] of [
     results.pop()
     calls[0].id = results[0].tool_use_id = "call_g_1"
   }],
-  ["duplicate result IDs", (_, results) => { results[1].tool_use_id = results[0].tool_use_id }],
+  ["conflicting duplicate result IDs", (_, results) => { results[1].tool_use_id = results[0].tool_use_id }],
   ["duplicate call IDs", calls => { calls[1].id = calls[0].id }],
   ["ambiguous same-name calls with replacement IDs", (calls, results) => {
     calls.reverse()
@@ -346,28 +378,38 @@ for (const [why, change] of [
     results[1].content = "[The result of this tool call is unavailable: the turn was interrupted.]"
   }],
 ]) {
-  test(`a planned batch survives ${why} until all saved results return`, async () => {
-    await withKit(async (kit) => {
-      const replies = serialReads(kit)
-      const body = baseBody()
-      const first = await readSse(await kit.request(body))
-      assert.equal(first.content.length, 2)
-      const bad = continueWithToolResults(body, first, () => "discard")
-      change(bad.messages.at(-2).content, bad.messages.at(-1).content)
-      const { status } = await kit.request(bad)
-      assert.equal(status, 409)
-      assert.deepEqual(replies, [])
-      const next = continueWithToolResults(body, first, c => c.input.path)
-      assert.equal((await readSse(await kit.request(next))).stopReason, "end_turn")
-      assert.deepEqual(replies, ["/a", "/b"])
-      assert.equal(kit.promptSerial, 1)
-      assert.equal(kit.sessionSerial, 1)
-    })
+  test(`planned calls use ordinary handling for ${why}`, async () => {
+    const responses = []
+    for (const enabled of [false, true]) {
+      await withKit(async (kit) => {
+        // Give the native 30 ms window and the early batch the same client-visible pair.
+        if (enabled) serialReads(kit)
+        else kit.prompts.push(async agent => {
+          await agent.tools([["Read", { path: "/a" }], ["Read", { path: "/b" }]])
+          await agent.text("done")
+        })
+        kit.defaultPrompt = async agent => agent.text("replayed")
+        const body = baseBody()
+        const first = await readSse(await kit.request(body))
+        assert.equal(first.content.length, 2)
+        const next = continueWithToolResults(body, first, c => c.input.path)
+        change(next.messages.at(-2).content, next.messages.at(-1).content)
+        const reply = await kit.request(next, { signal: AbortSignal.timeout(5000) })
+        if (reply.ok) {
+          const parsed = await readSse(reply)
+          responses.push([reply.status, parsed.stopReason, parsed.content.map(c => c.text)])
+        } else {
+          const { error } = await reply.json()
+          responses.push([reply.status, error.message.replace(/toolu_[a-f0-9]+/g, "ID")])
+        }
+      }, batchOption(() => enabled))
+    }
+    assert.deepEqual(responses[1], responses[0])
   })
 }
 
 for (const problem of ["missing result", "changed arguments"]) {
-  test(`a default added to a past call cannot bypass a planned batch check for ${problem}`, async () => {
+  test(`a default added to a past call keeps normal handling for ${problem}`, async () => {
     await withKit(async (kit) => {
       const replies = []
       kit.prompts.push(async (agent) => {
@@ -390,11 +432,10 @@ for (const problem of ["missing result", "changed arguments"]) {
         missing.is_error = true
         missing.content = [{ type: "text", text: "[The result of this tool call is unavailable: the turn was interrupted.]" }]
       } else bad.messages.at(-2).content[1].input.path = "/other"
-      const { status } = await kit.request(bad)
-      assert.equal(status, 409)
-      assert.deepEqual(replies, [])
-      assert.equal((await readSse(await kit.request(saved))).stopReason, "end_turn")
-      assert.deepEqual(replies, ["/a", "/b"])
+      assert.equal((await readSse(await kit.request(bad))).stopReason, "end_turn")
+      assert.equal(replies[0], "/a")
+      if (problem === "missing result") assert.match(replies[1], /turn was interrupted/)
+      else assert.equal(replies[1], "/b")
       assert.equal(kit.turns[0].proc.historyInvalid, false)
       assert.equal(kit.sessionSerial, 1)
       assert.equal(kit.promptSerial, 1)
@@ -469,7 +510,23 @@ for (const existing of [plan, timedPlan]) {
   })
 }
 
-async function successivePlans(makePlan) {
+// A Gemini round trip can replace every tool ID, including earlier rounds.
+function withGeminiIDs(body) {
+  const wire = structuredClone(body)
+  const ids = new Map()
+  for (const message of wire.messages) {
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block.type === "tool_use") {
+        ids.set(block.id, "call_g_" + (ids.size + 1))
+        block.id = ids.get(block.id)
+      } else if (block.type === "tool_result") block.tool_use_id = ids.get(block.tool_use_id)
+    }
+  }
+  return wire
+}
+
+async function successivePlans(makePlan, wire = body => body) {
   await withKit(async (kit) => {
     const replies = []
     kit.prompts.push(async (agent) => {
@@ -485,14 +542,16 @@ async function successivePlans(makePlan) {
     const ids = new Set()
     let body = baseBody()
     for (const prefix of ["first", "second"]) {
-      const step = await readSse(await kit.request(body))
+      const step = await readSse(await kit.request(wire(body)))
       assert.equal(step.content.length, 2)
       for (const call of step.content) ids.add(call.id)
       body = continueWithToolResults(body, step, c => prefix + c.input.path)
     }
-    assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+    assert.equal((await readSse(await kit.request(wire(body)))).stopReason, "end_turn")
     assert.equal(ids.size, 4)
     assert.deepEqual(replies, ["first/a", "first/b", "second/a", "second/b"])
+    assert.equal(kit.promptSerial, 1)
+    assert.equal(kit.sessionSerial, 1)
   })
 }
 
@@ -501,6 +560,9 @@ test("successive plans reuse neither the previous results nor the previous ids",
 
 test("successive plans without response_id get fresh results even within the same second", () =>
   successivePlans(step => ({ ...timedPlan, step_index: step })))
+
+test("consecutive same-name batches accept Gemini replacement IDs without extra requests", () =>
+  successivePlans(step => ({ ...timedPlan, step_index: step }), withGeminiIDs))
 
 async function laterGeneration(firstPlan, nextPlan) {
   await withKit(async (kit) => {
@@ -527,6 +589,9 @@ async function laterGeneration(firstPlan, nextPlan) {
 
 test("the same arguments in a later generation need a fresh result", () =>
   laterGeneration(plan, { ...plan, response_id: "g2" }))
+
+test("a new generation still being written cannot take an earlier result", () =>
+  laterGeneration(plan, { ...plan, response_id: "g2", status: "RUNNING" }))
 
 test("a newer step without response_id cannot take the previous step's held result", () =>
   laterGeneration(timedPlan, timedPlan))
@@ -628,8 +693,8 @@ test("a steer replays both results without committing a partial batch to agy", a
   })
 })
 
-for (const retryAmbiguous of [false, true]) {
-  test(`a timed-out batch keeps its checks and the next two plans batch (ambiguous retry=${retryAmbiguous})`, async () => {
+for (const mode of ["original", "renamed", "partial"]) {
+  test(`a timed-out batch accepts late results and the next two plans batch (${mode})`, async () => {
     await withKit(async (kit) => {
       kit.env.AGY_BRIDGE_IDE_CALL_DEADLINE_MS = "250"
       const replies = []
@@ -652,11 +717,6 @@ for (const retryAmbiguous of [false, true]) {
       const first = await readSse(await kit.request(body))
       assert.deepEqual(first.content.map(c => c.input.path), pairs[0])
       body = continueWithToolResults(body, first, c => "saved " + c.input.path)
-      const bad = structuredClone(body)
-      bad.messages.at(-2).content.forEach((call, i) => {
-        call.id = bad.messages.at(-1).content[i].tool_use_id = "call_g_" + (i + 1)
-      })
-      assert.equal((await kit.request(bad)).status, 409)
       // Wait for the actual C callback, after agy received both timeout replies.
       let timer
       try {
@@ -666,13 +726,20 @@ for (const retryAmbiguous of [false, true]) {
       } finally { clearTimeout(timer) }
       assert.equal(replies.length, 2)
       for (const reply of replies) assert.match(reply, /still running/)
-      if (retryAmbiguous) assert.equal((await kit.request(bad)).status, 409)
+      if (mode === "partial") {
+        // C is already queued. Finish B under its original ID before exposing C/D.
+        body.messages.at(-1).content.pop()
+        const missing = await readSse(await kit.request(body, { signal: AbortSignal.timeout(5000) }))
+        assert.deepEqual(missing.content.map(c => [c.input.path, c.id]), [["/b", first.content[1].id]])
+        body = continueWithToolResults(body, missing, () => "saved /b")
+      }
+      const request = () => kit.request(mode === "renamed" ? withGeminiIDs(body) : body)
       for (const files of pairs.slice(1)) {
-        const step = await readSse(await kit.request(body))
+        const step = await readSse(await request())
         assert.deepEqual(step.content.map(c => c.input.path), files)
         body = continueWithToolResults(body, step, c => "fresh " + c.input.path)
       }
-      assert.equal((await readSse(await kit.request(body))).stopReason, "end_turn")
+      assert.equal((await readSse(await request())).stopReason, "end_turn")
       assert.deepEqual(replies.slice(2), ["fresh /c", "fresh /d", "fresh /e", "fresh /f"])
       assert.equal(kit.promptSerial, 1)
       assert.equal(kit.sessionSerial, 1)

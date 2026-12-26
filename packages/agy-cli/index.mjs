@@ -5965,7 +5965,11 @@ class Proc {
       } else {
         planned = turn.toolBatch.find(c => !c.mcpSeen && matchesPlannedTool(c, name, args, restoredSummary))
         if (!planned || state !== "same") {
-          throw new Error("agy bridge: cannot verify a batched tool call that may already have run")
+          // The transcript is only a hint. A different real request goes
+          // through normally. Keep a matching outstanding ID so a saved
+          // action isn't sent twice, but don't resume an uncertain history.
+          turn.batchSkipped = true
+          logBridgeEvent(this, turn, "batch_tools", "callback_fallback", {}, { matched: !!planned })
         }
       }
     }
@@ -6015,7 +6019,7 @@ class Proc {
     })
     call.deadline = setTimeout(() => { this.#deferCall(turn, call).catch(() => {}) }, ideCallDeadline())
     call.deadline.unref?.()
-    if (!planned) turn.push({ type: "tool", call })
+    if (!planned || call.sendWhenSeen) turn.push({ type: "tool", call })
     turn.arm()
     return call
   }
@@ -6185,9 +6189,6 @@ class Proc {
     this.keepWorkspace()
     let delivered = 0
     const unique = this.validateResults(results)
-    if (turn.toolBatch && !turn.toolBatch.every(c => c.result || results.some(item => item.call === c))) {
-      throw Object.assign(new Error("agy bridge: return all batched tool results together"), { statusCode: 409 })
-    }
     for (const { call, result, rawKey } of unique.values()) {
       clearTimeout(call.deadline)
       if (call.deferred) {
@@ -6204,6 +6205,20 @@ class Proc {
       call.rawResultKey = rawKey
       delivered++
       if (call.mcpSeen !== false) this.#respondMcp(call, { result })
+    }
+    if (turn.toolBatch && delivered && results.some(item => turn.toolBatch.includes(item.call))) {
+      // A client may return only part of a group. Let agy ask for the
+      // outstanding results in its usual order. Never offer a saved call
+      // again or emit a speculative call before the actual MCP request.
+      const outstanding = []
+      for (const call of turn.toolBatch) {
+        if (call.result || call.sendWhenSeen) continue
+        call.sendWhenSeen = true
+        if (call.mcpSeen) outstanding.push({ type: "tool", call })
+      }
+      // No response is attached yet. An expired call can already have
+      // the next generation queued behind it. Keep their replies apart.
+      turn.events.unshift(...outstanding)
     }
     if (turn.toolBatch && (turn.batchAdvanced || turn.toolBatch.every(c => c.mcpResponded))) turn.toolBatch = null
     if (delivered > 0) {
@@ -10695,12 +10710,10 @@ function batchUncommitted(turn) {
   return turn?.batchSkipped || (turn?.batchTools && turn.calls.some(call => call.batchDeferred && !call.lateDelivered))
 }
 
-// Magpie fills an absent result with this error in pairToolBlocks. There
-// is still no client result to give a planned call that may have run.
-const MISSING_BATCH_RESULT = "[The result of this tool call is unavailable: the turn was interrupted.]"
-
-// Recognize only the pending assistant row on its own history. Earlier
-// retries and other branches keep the regular matching and recovery paths.
+// The regular matcher gets first choice, including when a gateway
+// regenerated the IDs of an otherwise unchanged group. Only improve a
+// match when we can verify the entire reordered assistant row. Otherwise
+// leave validation, continuation and history recovery to the normal path.
 function matchPendingBatch(proc, history, ordinary, meta) {
   const turn = proc.turn
   const batch = turn.toolBatch
@@ -10711,55 +10724,46 @@ function matchPendingBatch(proc, history, ordinary, meta) {
     last?.role !== "assistant" || !Array.isArray(last.content)) return null
   const shown = lastAssistantCalls(expected)
   if (shown.length !== batch.length || shown.some((use, i) => use.id !== batch[i].id)) return null
-  const uses = last.content.filter(block => block.type === "tool_use")
-  const sameCall = (use, call) => use.name === call.name && stableJSON(use.input ?? {}) === stableJSON(call.arguments)
-  // A known ID still owns its result across a client fold or masking.
-  // Without a live match, require an exact prefix before claiming the row.
-  const linked = ordinary.some(({ match }) => match?.turn === turn && batch.includes(match.call))
-  if (!linked && (history.length !== expected.length ||
-    !uses.some(use => batch.some(call => use.id === call.id || sameCall(use, call))) ||
-    !sameHistory(expected.slice(0, -1), history.slice(0, -1)))) return null
-
-  // Check the whole exchange before changing any MCP socket or losing
-  // the live turn. A retry must bring saved results, never rerun tools.
-  const reject = reason => {
-    logBridgeEvent(proc, turn, "batch_tools", reason, meta, { calls: batch.length, results: ordinary.length })
-    const message = "agy bridge: resend all saved results with their original call IDs. Do not run the tools again."
-    throw Object.assign(new Error(message), { statusCode: 409 })
+  const fallback = reason => {
+    logBridgeEvent(proc, turn, "batch_tools", "fallback", meta, { cause: reason, calls: batch.length, results: ordinary.length })
+    return null
   }
-  if (uses.length !== batch.length || ordinary.length !== batch.length) reject("incomplete")
+  const uses = last.content.filter(block => block.type === "tool_use")
+  if (uses.length !== batch.length || ordinary.length !== batch.length) return fallback("incomplete")
+  const linked = ordinary.some(({ match }) => match?.turn === turn && batch.includes(match.call))
+  if (!linked && (history.length !== expected.length || !sameHistory(expected.slice(0, -1), history.slice(0, -1)))) return null
+
   const byID = new Map()
   const ordered = new Array(batch.length)
   for (const use of uses) {
-    if (!use.id || byID.has(use.id)) reject("duplicate_call")
-    let index = batch.findIndex(c => c.id === use.id)
+    if (!use.id || byID.has(use.id)) return fallback("duplicate_call")
+    const prior = ordinary.find(item => item.block.tool_use_id === use.id)?.match
+    let index = prior ? batch.indexOf(prior.call) : batch.findIndex(c => c.id === use.id)
     if (index < 0) {
-      // Never guess the order of repeated functions with replacement IDs.
-      if (toolCalls.has(use.id) || batch.filter(c => c.name === use.name).length !== 1) reject("ambiguous_call")
+      // Only a unique tool name can recover a missing ID on a reordered
+      // step. Same-name calls use the ordinary match or the native replay.
+      if (prior || toolCalls.has(use.id) || batch.filter(c => c.name === use.name).length !== 1) return fallback("unmatched_call")
       index = batch.findIndex(c => c.name === use.name)
     }
     const call = batch[index]
     const match = toolCalls.get(call.id)
-    if (ordered[index] || !sameCall(use, call) || match?.call !== call || match.turn !== turn) reject("call_mismatch")
+    if (ordered[index] || match?.call !== call || match.turn !== turn ||
+      use.name !== call.name || stableJSON(use.input ?? {}) !== stableJSON(call.arguments)) return fallback("call_mismatch")
     ordered[index] = use
     byID.set(use.id, match)
   }
-  const matches = ordinary.map(({ block, match: prior }) => {
+  const matches = []
+  for (const { block, match: prior } of ordinary) {
     const match = byID.get(block.tool_use_id)
-    if (!match || (prior && prior !== match)) reject("unmatched_result")
+    if (!match || (prior && prior !== match)) return fallback("unmatched_result")
     byID.delete(block.tool_use_id)
-    const value = block.content
-    if (block.is_error && (value === MISSING_BATCH_RESULT ||
-      (Array.isArray(value) && value.length === 1 && value[0]?.type === "text" && value[0].text === MISSING_BATCH_RESULT))) {
-      reject("missing_result")
-    }
-    return { block, match }
-  })
+    matches.push({ block, match })
+  }
   // Compare in emission order only here. recordToolResults must retain
   // the order the client will use again on its next request.
   let index = 0
   const content = last.content.map(block => block.type === "tool_use" ? ordered[index++] : block)
-  if (!sameHistory(expected.slice(-1), [{ ...last, content }])) reject("history_mismatch")
+  if (!sameHistory(expected.slice(-1), [{ ...last, content }])) return fallback("history_mismatch")
   const reordered = ordered.some((use, i) => use !== uses[i])
   logBridgeEvent(proc, turn, "batch_tools", reordered ? "reordered" : "matched", meta, { calls: batch.length })
   return { matches, batch, history: reordered ? [...history.slice(0, -1), { ...last, content }] : history }
@@ -13941,7 +13945,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
               const next = currentTurn.events.length ? currentTurn.events.shift() : await currentTurn.next(remaining, signal)
               if (finished) return
               if (!next) break
-              if (next.type !== "tool") {
+              if (next.type !== "tool" || next.call.sendWhenSeen !== event.call.sendWhenSeen) {
                 // Preserve the boundary for the next HTTP response. Text,
                 // completion and errors must never be pulled across a batch.
                 currentTurn.events.unshift(next)
@@ -13953,7 +13957,7 @@ function makeAnthropicStream(proc, turn, body, msgId, signal, step = turn.regist
               }
               if (performance.now() >= batchDeadline) break
             }
-            if (currentTurn.toolPlanCursor) {
+            if (currentTurn.toolPlanCursor && !event.call.sendWhenSeen) {
               for (const call of currentProc.planTools(currentTurn, emittedCalls, body)) emitToolUse(call)
             }
             const usage = await settleUsage(currentProc, currentTurn, currentStep, responseContent)

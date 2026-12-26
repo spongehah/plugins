@@ -131,10 +131,13 @@ export function plannedTools(cursor, proc, emitted, prefix, clientToolInput) {
 // A missing or truncated transcript must never trigger a second execution.
 export function plannerState(cursor) {
   const row = latest(cursor.file)
-  if (row?.type !== "PLANNER_RESPONSE" || row.status !== "DONE") return "unknown"
+  if (row?.type !== "PLANNER_RESPONSE") return "unknown"
   const key = plannerKey(row)
   if (!key) return "unknown"
+  // A newer generation owns its real callbacks even while its full plan
+  // is being written. Only completed plans can supply additional calls.
   if (row.step_index > cursor.step && key !== cursor.key) return "next"
+  if (row.status !== "DONE") return "unknown"
   if (row.step_index === cursor.step && key === cursor.key && isDeepStrictEqual(row.tool_calls, cursor.calls)) return "same"
   return "unknown"
 }
